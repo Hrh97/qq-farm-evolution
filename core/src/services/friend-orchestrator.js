@@ -1340,6 +1340,10 @@ function startFriendCheckLoop(opts = {}) {
     // 与好友巡查同生命周期启动/停止
   require('./friend-auto-bad').startAutoBadLoop();
 
+  // 重点好友上线 → 巡田拉近唤醒（2026-11-29）：与在线捣乱同一条证据流，
+  // 上线即把该好友巡田拉到 300ms 后，主循环歇息时也能秒级发现上线
+  require('./friend-online-wake').startOnlineWake();
+
   if (!externalSchedulerMode) {
     // Start after a 2-minute delay
     const initialDelay = 2 * 60 * 1000;
@@ -1365,6 +1369,7 @@ function stopFriendCheckLoop() {
   dogInfoBootstrapAttempted = false;
   dogInfoBootstrapReadyAt = 0;
   require('./friend-auto-bad').stopAutoBadLoop();
+  require('./friend-online-wake').stopOnlineWake();
   watchlistPollLoopArmed = false;
   watchlistPollNextAt.clear();
   clearAllInvalidKnownFriendGidCooldown();
