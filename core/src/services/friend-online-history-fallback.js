@@ -109,7 +109,11 @@ function mergeWithServerEvidence(historyMap, friends, now = Date.now()) {
         serverLoginAt: toMs(friend.lastLoginAt) || 0,
         serverOfflineAt: offlineFromFriend(friend),
       } : null;
-      out[gid] = { ...real, evidence: 'realtime', ...(corroboration ? { serverCorroboration: corroboration } : {}) };
+      const merged = { ...real, evidence: 'realtime', ...(corroboration ? { serverCorroboration: corroboration } : {}) };
+      // 服务端窗口未被实时会话覆盖（bot 错过该段）→ 读时补一段推算会话；
+      // 不写回实时存储，之后 bot 亲眼记录同段后覆盖检测会自动停止补段。
+      fillServerGap(merged, real, friend, corroboration, now);
+      out[gid] = merged;
     } else {
       const fallback = friend ? buildServerFallback(friend, now) : null;
       out[gid] = fallback || { ...(real || emptyHistory()), evidence: friend ? 'none' : 'realtime' };
@@ -122,6 +126,47 @@ function mergeWithServerEvidence(historyMap, friends, now = Date.now()) {
     out[gid] = fallback || { ...emptyHistory(), evidence: 'none' };
   }
   return out;
+}
+
+/**
+ * 服务端证据窗口未被实时会话覆盖时，把错过的一段补进 items（读时合成）。
+ * 覆盖判定：任一实时会话与服务端窗口相交，或实时仍在进行中（online=true，
+ * 在途会话已由边沿检测跟踪，不重复补段）。
+ */
+function fillServerGap(merged, real, friend, corroboration, now) {
+  if (!corroboration || real.online === true) return;
+  const login = corroboration.serverLoginAt;
+  if (!login || login > now) return;
+  const offline = corroboration.serverOfflineAt;
+  const prevItems = Array.isArray(real.items) ? real.items : [];
+  const overlaps = prevItems.some(it => {
+    const on = Number(it.onAt) || 0;
+    const off = Number(it.offAt) || now;
+    return off >= login && on <= (offline > 0 ? offline : now);
+  });
+  if (overlaps) return;
+  let synthesized = null;
+  if (offline > login) {
+    synthesized = { onAt: login, offAt: offline, durationMs: offline - login, source: 'server_fallback' };
+  } else if (friend && friend.online === true) {
+    // 服务端认为仍在线而实时没有在途会话：补一段进行中的推算会话
+    synthesized = { onAt: login, offAt: 0, durationMs: Math.max(0, now - login), source: 'server_fallback' };
+  }
+  if (!synthesized) return;
+  const items = prevItems.concat(synthesized).sort((a, b) => (Number(b.onAt) || 0) - (Number(a.onAt) || 0));
+  const addMs = synthesized.durationMs || 0;
+  const sameDay = dayKey(login, now) === dayKey(0, now);
+  merged.items = items;
+  merged.totalCount = Number(real.totalCount || 0) + 1;
+  merged.totalMs = Number(real.totalMs || 0) + addMs;
+  merged.todayCount = Number(real.todayCount || 0) + (sameDay ? 1 : 0);
+  merged.todayMs = Number(real.todayMs || 0) + (sameDay ? addMs : 0);
+  merged.evidence = 'realtime+server_fallback';
+  if (!offline && friend && friend.online === true) {
+    merged.online = true;
+    merged.since = login;
+    merged.currentMs = addMs;
+  }
 }
 
 module.exports = {
