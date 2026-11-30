@@ -24,7 +24,7 @@ test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const codec = require('../src/services/ranch-codec');
 const { createRanchService } = require('../src/services/ranch-service');
-const { createGameSceneCoordinator, SCENE_METHOD, SCENE_SERVICE } = require('../src/runtime/game-scene-coordinator');
+const { createGameSceneCoordinator, sceneAdmission, SCENE_METHOD, SCENE_SERVICE } = require('../src/runtime/game-scene-coordinator');
 
 const facility = { instance_id: '11', facility_id: 6001001, module_type: 6, state: 1, level: 1, capacity: 3,
   ranch: { ranch_inst_id: '11', capacity: 3, animal_count: 1, husbandry_type: 1,
@@ -88,11 +88,24 @@ const views = {
 async function checkAdmission(fn, expected) {
   const f = fixture();
   f.windowCount = 17;
-  f.totalLimit = f.windowCount + expected.length + 8 - 1;
+  // 准入边界不再是「固定 +8 预留」，而是按剩余额度自适应（见 sceneAdmission）。
+  // 这里不再硬编码公式：从 sceneAdmission 反推最紧的拒绝边界，
+  // 保证「差一格就被拒、再加一格就放行」这个意图仍然被锁住。
+  const calls = expected.length;
+  const profileOf = limit => ({ totalLimit: limit, windowCount: f.windowCount,
+    perMethodLimit: f.perMethodLimit, top: [{ method: `${SCENE_SERVICE}.${SCENE_METHOD}`, count: 1 }] });
+  let admittedLimit = null;
+  for (let limit = f.windowCount + 1; limit <= f.windowCount + 200; limit++) {
+    if (sceneAdmission(profileOf(limit), calls, 3).allowed) { admittedLimit = limit; break; }
+  }
+  assert.ok(admittedLimit !== null, '应存在放行的总预算边界');
+  assert.ok(!sceneAdmission(profileOf(admittedLimit - 1), calls, 3).allowed,
+    '边界减一必须被拒');
+  f.totalLimit = admittedLimit - 1;
   const denied = await fn(f.service);
   assert.equal(denied.code, 'RANCH_BUDGET_BUSY');
   assert.deepEqual(f.calls, []);
-  f.totalLimit++;
+  f.totalLimit = admittedLimit;
   f.perMethodLimit--;
   assert.equal((await fn(f.service)).code, 'RANCH_BUDGET_BUSY');
   assert.deepEqual(f.calls, []);
@@ -167,13 +180,22 @@ test('execute still reserves ten calls and binds a zero-dispatch budget rejectio
   const quote = await f.service.prepare('buy', views.shop.input);
   assert.equal(quote.ok, true, quote.error);
   f.calls.length = 0;
-  f.totalLimit = 17;
+  // execute 的租约是 10 次调用，准入边界同样按剩余额度自适应：
+  // 从 sceneAdmission 反推「差一格就被拒」的边界，保留零派发语义。
+  const profileOf = limit => ({ totalLimit: limit, windowCount: f.windowCount,
+    perMethodLimit: f.perMethodLimit, top: [{ method: `${SCENE_SERVICE}.${SCENE_METHOD}`, count: 1 }] });
+  let admittedLimit = null;
+  for (let limit = 1; limit <= 200; limit++) {
+    if (sceneAdmission(profileOf(limit), 10, 3).allowed) { admittedLimit = limit; break; }
+  }
+  assert.ok(admittedLimit !== null, '应存在放行的总预算边界');
+  f.totalLimit = admittedLimit - 1;
   const denied = await f.service.execute(quote.data.id);
   assert.equal(denied.code, 'RANCH_BUDGET_BUSY');
   assert.equal(denied.operationNotSent, true);
   assert.equal(denied.quoteId, quote.data.id);
   assert.deepEqual(f.calls, []);
-  f.totalLimit++;
+  f.totalLimit = admittedLimit;
   f.readFailure = Object.assign(new Error('synthetic read timeout'), { code: 'LOCAL_REQUEST_TIMEOUT', operationNotSent: true, quoteId: quote.data.id });
   const timeout = await f.service.execute(quote.data.id);
   assert.equal(timeout.ok, false);

@@ -64,6 +64,7 @@ test('plantFromBagSeeds plants seeds outside the priority list instead of droppi
       { seedId: 25995, name: '芦苇种子', count: 3, requiredLevel: 1, plantSize: 1, image: '' },
       { seedId: 20002, name: '白萝卜种子', count: 1, requiredLevel: 1, plantSize: 1, image: '' },
     ],
+    invalidatePanelBagCache: () => {},
   });
   require.cache[storePath] = mockModule(storePath, {
     getBagSeedPriority: () => [20001],

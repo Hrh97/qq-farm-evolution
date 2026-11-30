@@ -10,6 +10,38 @@ const maintenance = (service, method) => (service === 'gamepb.userpb.UserService
   || (service === 'gamepb.acepb.AceService' && method === 'AntiData');
 const priorityMethod = (service, method) => service === 'gamepb.plantpb.PlantService' && ['Harvest', 'Steal', 'AllLands'].includes(method);
 
+// 场景切换与恢复要留出余量，但固定预留（8）会把牧场永久挡在门外：
+// 60s 总预算 80，自身稳定占用 60+ 时，windowCount + maxCalls + 8 必然越界，
+// 牧场被判定「本轮请求预算不足」，而治理器此时其实还放行（windowCount < 80）。
+// 改为按剩余额度自适应：宽裕时保留满额余量（保护农场与场景恢复），
+// 紧张时收敛到最小预留，让仍塞得下的本轮能挤进来。
+const SCENE_RESERVE_MAX = 8;
+const SCENE_RESERVE_MIN = 2;
+
+// 纯函数：按请求画像判断牧场场景准入。导出供测试直接验证边界。
+function sceneAdmission(profile, calls, sceneCalls = 2) {
+  if (!profile || !Number.isFinite(profile.totalLimit) || !Number.isFinite(profile.windowCount)) {
+    return { allowed: false, reason: 'no_profile', remaining: 0, reserve: 0, used: 0 };
+  }
+  const top = profile.top || [];
+  const found = top.find(item => item.method === `${SCENE_SERVICE}.${SCENE_METHOD}`);
+  const used = found ? found.count : top.length < 12 ? 0 : Math.floor(profile.windowCount / 13);
+  // 与治理器同口径：watch 模式下总预算放宽到 1.5 倍，不能按裸 totalLimit 判断。
+  const limit = Number.isFinite(profile.effectiveTotalLimit) ? profile.effectiveTotalLimit : profile.totalLimit;
+  const remaining = limit - profile.windowCount;
+  if (remaining < calls) {
+    return { allowed: false, reason: 'no_room', remaining, reserve: 0, used };
+  }
+  const reserve = Math.min(SCENE_RESERVE_MAX, Math.max(SCENE_RESERVE_MIN, Math.floor(remaining / 4)));
+  if (remaining < calls + reserve) {
+    return { allowed: false, reason: 'reserve', remaining, reserve, used };
+  }
+  if (used + sceneCalls > profile.perMethodLimit) {
+    return { allowed: false, reason: 'method_limit', remaining, reserve, used };
+  }
+  return { allowed: true, reason: 'ok', remaining, reserve, used };
+}
+
 /** One physical connection can only have one confirmed active gameplay scene. */
 function createGameSceneCoordinator(options) {
   const context = new AsyncLocalStorage();
@@ -39,11 +71,7 @@ function createGameSceneCoordinator(options) {
   function profileAllows(calls, sceneCalls = 2) {
     const profile = options.profile?.();
     if (profile?.policySupported === true && profile.enabled === false) return true;
-    if (!profile || !Number.isFinite(profile.totalLimit) || !Number.isFinite(profile.windowCount)) return false;
-    const top = profile.top || [];
-    const found = top.find(item => item.method === `${SCENE_SERVICE}.${SCENE_METHOD}`);
-    const used = found ? found.count : top.length < 12 ? 0 : Math.floor(profile.windowCount / 13);
-    return profile.windowCount + calls + 8 <= profile.totalLimit && used + sceneCalls <= profile.perMethodLimit;
+    return sceneAdmission(profile, calls, sceneCalls).allowed;
   }
   function scheduleRecovery() {
     if (scene === 1 || lease || recovery || !identity().connected) return;
@@ -184,4 +212,4 @@ function createGameSceneCoordinator(options) {
   return { send, run, recover, acceptsEvent,
     snapshot: () => ({ scene, busy: !!lease, recoveryRequired: scene !== 1 && !lease, storageWarning }) };
 }
-module.exports = { createGameSceneCoordinator, sceneError, SCENE_SERVICE, SCENE_METHOD };
+module.exports = { createGameSceneCoordinator, sceneError, sceneAdmission, SCENE_SERVICE, SCENE_METHOD };

@@ -184,12 +184,49 @@ async function getBagForPanel() {
   }
 }
 
+// ---- 自动化扫描用的短期背包缓存 ----
+// 化肥礼包扫描、种子礼包扫描、种植选种在同一个农场 tick 里会各读一次背包，
+// 实测 ItemService.Bag 达 16~23 次/分钟，是 60s 总预算的最大占用者，
+// 也是牧场被判定「本轮请求预算不足」的主要推手。
+// 这三条路径都是「只读背包、读完做本地判断」，短 TTL 内复用同一份快照即可；
+// 任何背包变更（使用/出售/批量使用）都会调 invalidatePanelBagCache() 立即失效。
+// 缓存窗口取 5s：覆盖同一轮 tick 内的多次读取，又不会让背包状态明显过期。
+const AUTOMATION_BAG_CACHE_MS = 5 * 1000;
+let automationBagCache = null;
+let automationBagCacheAt = 0;
+let automationBagInFlight = null;
+
+async function getBagForAutomation() {
+  const now = Date.now();
+  if (automationBagCache && now - automationBagCacheAt < AUTOMATION_BAG_CACHE_MS) {
+    return automationBagCache;
+  }
+  if (automationBagInFlight) return automationBagInFlight;
+  const pending = (async () => {
+    const bag = await getBag();
+    if (automationBagInFlight === pending) {
+      automationBagCache = bag;
+      automationBagCacheAt = Date.now();
+    }
+    return bag;
+  })();
+  automationBagInFlight = pending;
+  try {
+    return await pending;
+  } finally {
+    if (automationBagInFlight === pending) automationBagInFlight = null;
+  }
+}
+
 function invalidatePanelBagCache() {
   panelBagCache = null;
   panelBagCacheAt = 0;
   panelBagRetryAfter = 0;
   // 在途读取也解除引用：其完成体检查 inFlight === pending 失败，不会写回旧数据
   panelBagInFlight = null;
+  // 自动化扫描缓存同样失效：背包刚被改动，读到的数量不再可信。
+  automationBagCache = null;
+  automationBagCacheAt = 0;
 }
 
 function toSellItem(raw, exactMaterial = false) {
@@ -414,7 +451,7 @@ function isFertilizerContainerFullError(err) {
 async function autoOpenFertilizerGiftPacks() {
   try {
     require('./automation-observability').logAutomationQuery('fertilizer', '正在查询背包化肥道具与容器余量');
-    const bag = await getBag();
+    const bag = await getBagForAutomation();
     const items = getBagItems(bag);
     const payloads = collectFertilizerUsePayload(items);
 
@@ -504,7 +541,7 @@ async function openFertilizerGiftPacksSilently() {
 // 与化肥礼包通道互不干扰，由独立开关 seed_gift_auto_open 控制。
 async function autoOpenSeedGiftPacks() {
   try {
-    const bag = await getBag();
+    const bag = await getBagForAutomation();
     const items = getBagItems(bag);
     const payloads = collectSeedGiftPayloads(items);
     if (payloads.length <= 0) return 0;
@@ -1006,6 +1043,10 @@ function getBagSeedsFromItems(items) {
   return Array.from(seedMap.values());
 }
 
+// 种植路径保持无缓存读取：种下的是「此刻真实拥有」的种子数量，
+// 短 TTL 快照可能已经过期（别处刚种过一批），会导致服务端拒绝。
+// 只有「扫描型」读取（化肥礼包 / 种子礼包）才走自动化缓存 ——
+// 它们读完只做本地判断，且任何背包变更都会立即失效缓存。
 async function getBagSeeds() {
   const bag = await getBag();
   return getBagSeedsFromItems(getBagItems(bag));
@@ -1040,8 +1081,10 @@ module.exports = {
   getBagSeeds,
   getBagSeedsForPanel,
   getBagForPanel,
+  getBagForAutomation,
   invalidatePanelBagCache,
   BAG_PANEL_CACHE_MS,
+  AUTOMATION_BAG_CACHE_MS,
   getContainerHoursFromBagItems,
   getBagSeedsFromItems,
   inspectBagItemShows,

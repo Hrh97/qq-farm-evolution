@@ -734,6 +734,16 @@ function handleNotify(msg) {
             return;
         }
 
+        // 图鉴奖励红点：服务端在有可领图鉴奖励时推送。此前它是「未知推送」，
+        // 只留日志不响应，导致任务模块只能靠每轮巡查轮询图鉴奖励——
+        // 每轮要发 1 次 ClaimAllRewardsV2 + 2 次背包读取，是 60s 请求预算的
+        // 主要占用者，也是牧场被判定「本轮请求预算不足」的主要推手。
+        // 这里只发事件（空消息，无需解码），由任务模块按红点触发领取。
+        if (type.includes('IllustratedRewardRedDotNotifyV2')) {
+            networkEvents.emit('illustratedRewardRedDot', { type });
+            return;
+        }
+
         // 未识别推送绝不触发新接口或重试，只留一条有界证据给下一轮安全巡检。
         const safeType = String(type || '(empty)')
             .replace(/[^\w.$/-]/g, '?')

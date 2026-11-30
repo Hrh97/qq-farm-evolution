@@ -139,7 +139,9 @@ async function claimAllIllustratedRewards() {
 }
 
 /**
- * 从背包获取点券余额（物品 ID=500）
+ * 从背包获取点券余额（物品 ID=1002）
+ * 注意：旧实现找的是 ID=500，而物品目录里点券是 1002（500 根本不存在），
+ * 导致该函数恒返回 0，图鉴奖励「领到多少点券」永远算成 0。
  */
 async function getTicketBalanceFromBag() {
   try {
@@ -147,7 +149,7 @@ async function getTicketBalanceFromBag() {
     const bag = await getBag();
     const items = getBagItems(bag);
     for (const item of items || []) {
-      if (toNum(item && item.id) === 500) {
+      if (toNum(item && item.id) === 1002) {
         return Math.max(0, toNum(item && item.count));
       }
     }
@@ -361,20 +363,54 @@ async function checkAndClaimActives(actives) {
 
 // ---- 图鉴奖励处理 ----
 
-async function checkAndClaimIllustratedRewards() {
+// 图鉴奖励的服务端红点通知（IllustratedRewardRedDotNotifyV2）是有值的触发源：
+// 服务端只在真的有可领图鉴奖励时才推。之前这里每轮巡查都无条件跑一次
+// checkAndClaimIllustratedRewards()，每次要发 1 次 ClaimAllRewardsV2 + 2 次
+// 背包读取（领奖前后各读一次点券余额），是 60s 请求预算的最大占用者，
+// 直接把牧场挤到「本轮请求预算不足」。
+// 改成：默认只认红点推送触发 + 每天一次兜底轮询（防止推送丢失）。
+let illustratedRedDotPending = false;
+let illustratedLastCheckDayKey = '';
+let illustratedLastCheckAt = 0;
+let illustratedLastAttemptAt = 0;
+let illustratedChecking = false;
+const ILLUSTRATED_FALLBACK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+function onIllustratedRedDot() {
+  illustratedRedDotPending = true;
+  if (illustratedChecking) return;
+  // 红点推送到达即尝试领取；失败不重试，等下一次推送或每日兜底。
+  void checkAndClaimIllustratedRewards('red_dot').catch(() => false);
+}
+
+async function checkAndClaimIllustratedRewards(trigger = 'poll') {
+  if (illustratedChecking) return false;
+  const now = Date.now();
+  const sinceLastAttempt = now - (illustratedLastAttemptAt || 0);
+  const dueByFallback = sinceLastAttempt >= ILLUSTRATED_FALLBACK_INTERVAL_MS;
+  // 红点触发不需要满足兜底间隔；兜底触发必须真的到期（或有待处理的红点）。
+  if (trigger !== 'red_dot' && !illustratedRedDotPending && !dueByFallback) return false;
+
+  illustratedChecking = true;
+  illustratedRedDotPending = false;
+  illustratedLastAttemptAt = now;
   try {
-    if (getPauseRemainMs() > 0) return false;
-    const beforeTicket = await getTicketBalanceFromBag();
     if (getPauseRemainMs() > 0) return false;
     const reply = await claimAllIllustratedRewards();
     const allItems = [
       ...(Array.isArray(reply && reply.items) ? reply.items : []),
       ...(Array.isArray(reply && reply.bonus_items) ? reply.bonus_items : []),
     ];
-    const afterTicket = await getTicketBalanceFromBag();
-    const ticketGain = Math.max(0, afterTicket - beforeTicket);
+    // 领取成功的判定改用回包内容：无可领奖励时服务端返回业务错误或空列表，
+    // 不会走到这里；有内容即说明领到了。点券数量直接按回包里的 ID=1002 累加，
+    // 不必再读背包 —— 背包读取是 60s 预算里的大户。
+    if (allItems.length === 0) return false;
 
-    if (ticketGain <= 0) return false;
+    illustratedLastCheckDayKey = getDateKey();
+    const ticketGain = allItems.reduce((sum, item) => {
+      const id = toNum(item && item.id);
+      return id === 1002 ? sum + Math.max(0, toNum(item && item.count)) : sum;
+    }, 0);
 
     log('任务', `领取成功: 点券${ticketGain}`, {
       module: 'task', event: '图鉴奖励', result: 'ok', scope: 'illustrated', count: allItems.length,
@@ -386,6 +422,8 @@ async function checkAndClaimIllustratedRewards() {
     return true;
   } catch {
     return false;
+  } finally {
+    illustratedChecking = false;
   }
 }
 
@@ -499,8 +537,8 @@ async function checkAndClaimTasks() {
 
     // 活跃奖励
     await checkAndClaimActives(taskInfo.actives || []);
-    // 图鉴奖励
-    await checkAndClaimIllustratedRewards();
+    // 图鉴奖励：红点推送触发为主，这里只做兜底轮询（内部有间隔判断，不会白发请求）。
+    await checkAndClaimIllustratedRewards('poll');
   } catch (err) {
     if (isTransientError(err)) return;
     logWarn('任务', `检查任务失败: ${err.message}`, {
@@ -701,10 +739,16 @@ async function onTaskClaimTimer() {
   if (!payload) return;
   if (payload.hasClaimable) await claimTasksFromList(payload.claimable);
   await checkAndClaimActives(payload.actives);
-  await checkAndClaimIllustratedRewards();
+  // 图鉴奖励由红点推送触发（onIllustratedRedDot），此处只做兜底轮询：
+  // checkAndClaimIllustratedRewards 内部会判断兜底间隔是否到期，未到期直接返回，
+  // 不会白发请求。保留这一步是为了红点推送丢失时仍能领到。
+  await checkAndClaimIllustratedRewards('poll');
 }
 function bindTaskSessionState() {
   if (taskSystemInitialized) networkEvents.on('taskInfoNotify', onTaskInfoNotify);
+  // 图鉴红点推送：服务端在有可领图鉴奖励时才推。接线后图鉴领奖不再依赖
+  // 每轮巡查的轮询，也不再需要为算点券余额读两次背包。
+  networkEvents.on('illustratedRewardRedDot', onIllustratedRedDot);
   taskScheduler.bindTimeoutTask('ranch_task_refresh', refreshTaskAfterRanch);
   taskScheduler.bindTimeoutTask('task_claim_debounce', onTaskClaimTimer);
   taskScheduler.bindTimeoutTask('task_init_bootstrap', checkAndClaimTasks);
