@@ -85,6 +85,45 @@ function buildServerFallback(friend, now) {
 }
 
 /**
+ /**
+ * 把服务端窗口落进历史存储（推算段持久化）。
+ *
+ * 服务端窗口每次只保留最新一段——好友下次上线，上一段的登录/下线时刻就被
+ * 新窗口顶掉。若推算段只在读时合成，历史推算记录会随服务端窗口滚动而丢失。
+ * 这里把每个未被实时会话覆盖的服务端窗口记入 history 的 serverItems（落盘），
+ * 逐条积累，同一 (onAt, offAt) 幂等。
+ *
+ * 只记录"有结束时刻"的完整段；服务端说仍在线但没有下线时刻的窗口无法作为
+ * 完整会话留存，仍由读时合成处理。
+ *
+ * @returns {Array} 本次新记录的推算段
+ */
+function recordServerFallbacks(friends, historyMap, now = Date.now(), history) {
+  const store = history || require('./friend-online-history');
+  const recorded = [];
+  for (const f of Array.isArray(friends) ? friends : []) {
+    const gid = Number(f && f.gid);
+    const login = toMs(f && f.lastLoginAt);
+    const off = offlineFromFriend(f);
+    if (!Number.isFinite(gid) || gid <= 0) continue;
+    if (!login || login > now) continue;
+    if (!off || off <= login) continue; // 无结束时刻 → 不留存，读时合成
+    const hist = (historyMap || {})[String(gid)] || (historyMap || {})[gid];
+    const items = Array.isArray(hist && hist.items) ? hist.items : [];
+    const overlaps = items.some(it => {
+      const on = Number(it.onAt) || 0;
+      const o = Number(it.offAt) || now;
+      return o >= login && on <= off;
+    });
+    if (overlaps) continue;
+    if (store.noteServerFallback(gid, login, off, off - login)) {
+      recorded.push({ gid, onAt: login, offAt: off, durationMs: off - login });
+    }
+  }
+  return recorded;
+}
+
+/**
  * 把实时边沿历史与服务端证据合并：
  *  - 有实时会话 → 实时为准，附 serverCorroboration 佐证时间戳
  *  - 无实时会话 → 服务端兜底合成（标记 fallback）
@@ -102,16 +141,17 @@ function mergeWithServerEvidence(historyMap, friends, now = Date.now()) {
     if (!Number.isFinite(gid) || gid <= 0) continue;
     seen.add(gid);
     const real = historyMap[key];
-    const hasReal = !!real && ((Array.isArray(real.items) && real.items.length > 0) || real.online === true || Number(real.totalCount) > 0);
+    const items = Array.isArray(real && real.items) ? real.items : [];
+    const hasReal = items.length > 0 || real?.online === true || Number(real?.totalCount) > 0;
     const friend = byGid.get(gid);
     if (hasReal) {
       const corroboration = friend ? {
         serverLoginAt: toMs(friend.lastLoginAt) || 0,
         serverOfflineAt: offlineFromFriend(friend),
       } : null;
-      const merged = { ...real, evidence: 'realtime', ...(corroboration ? { serverCorroboration: corroboration } : {}) };
-      // 服务端窗口未被实时会话覆盖（bot 错过该段）→ 读时补一段推算会话；
-      // 不写回实时存储，之后 bot 亲眼记录同段后覆盖检测会自动停止补段。
+      const merged = { ...real, evidence: computeEvidence(items), ...(corroboration ? { serverCorroboration: corroboration } : {}) };
+      // 服务端窗口未被任何会话覆盖（bot 错过该段且尚未留存）→ 读时补一段推算会话。
+      // 已留存的推算段会与实时段/自身重合，此处不重复补。
       fillServerGap(merged, real, friend, corroboration, now);
       out[gid] = merged;
     } else {
@@ -126,6 +166,17 @@ function mergeWithServerEvidence(historyMap, friends, now = Date.now()) {
     out[gid] = fallback || { ...emptyHistory(), evidence: 'none' };
   }
   return out;
+}
+
+/** 来源标记：实时与推算混合 / 纯推算 / 纯实时 / 无。 */
+function computeEvidence(items) {
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return 'none';
+  const hasServer = list.some(it => it.source === 'server_fallback');
+  const hasRealtime = list.some(it => it.source !== 'server_fallback');
+  if (hasServer && hasRealtime) return 'realtime+server_fallback';
+  if (hasServer) return 'server_fallback';
+  return 'realtime';
 }
 
 /**
@@ -174,4 +225,6 @@ module.exports = {
   offlineFromFriend,
   buildServerFallback,
   mergeWithServerEvidence,
+  recordServerFallbacks,
+  computeEvidence,
 };

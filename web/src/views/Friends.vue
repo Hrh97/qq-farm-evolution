@@ -162,10 +162,15 @@ const watchlistManageItems = computed(() =>
       todayCount: Number(oh?.todayCount) || 0,
       todayMs: Number(oh?.todayMs) || 0,
       totalMs: Number(oh?.totalMs) || 0,
-      sessions: Array.isArray(oh?.items) ? oh.items.slice(0, 8) : [],
+      // 全部会话段（实时+推算）都展示：推算段已逐段留存，截断会漏历史
+      sessions: Array.isArray(oh?.items) ? oh.items.slice(0, 20) : [],
       // 数据来源：realtime=实时边沿 / server_fallback=服务端时间兜底 / none=无记录
       evidence: String(oh?.evidence || ''),
       fallback: oh?.fallback === true,
+      // 其中有多少段是服务端推算（前端单独提示）
+      fallbackCount: Array.isArray(oh?.items)
+        ? oh.items.filter((s: any) => s?.source === 'server_fallback').length
+        : 0,
       serverCorroboration: oh?.serverCorroboration || null,
     }
   }),
@@ -1051,11 +1056,14 @@ async function handleBatchAddKnownFriendGids() {
                   <span>累计在线 <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(item.totalMs) }}</b></span>
                 </div>
                 <div v-if="item.fallback" class="mb-2 text-xs text-amber-600 dark:text-amber-400">
-                  服务端时间推算（bot 未在场时错过，仅供佐证）
+                  服务端时间推算（bot 未在场时错过的时段，已按段留存）
                 </div>
                 <div v-else-if="item.serverCorroboration && (item.serverCorroboration.serverLoginAt || item.serverCorroboration.serverOfflineAt)" class="mb-2 text-xs text-gray-400">
                   服务端佐证：登录 {{ item.serverCorroboration.serverLoginAt ? formatOnlineTime(item.serverCorroboration.serverLoginAt) : '-' }}
                   · 离线 {{ item.serverCorroboration.serverOfflineAt ? formatOnlineTime(item.serverCorroboration.serverOfflineAt) : '-' }}
+                </div>
+                <div v-if="item.fallbackCount > 0" class="mb-2 text-xs text-amber-600 dark:text-amber-400">
+                  其中 {{ item.fallbackCount }} 段为服务端推算（bot 未在场时错过，已逐段留存）
                 </div>
                 <div v-if="item.sessions.length === 0" class="text-xs text-gray-400">暂无在线记录（检测到上线/下线边沿后自动记录）</div>
                 <div v-else class="space-y-1">
@@ -1064,7 +1072,7 @@ async function handleBatchAddKnownFriendGids() {
                     :key="idx"
                     class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
                   >
-                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-blue-400" />
+                    <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
                     <span>{{ formatOnlineTime(s.onAt) }}</span>
                     <span class="text-gray-400">→</span>
                     <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>

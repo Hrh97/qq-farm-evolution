@@ -24,7 +24,7 @@ const crypto = require('node:crypto');
 const MAX_SESSIONS_PER_GID = 30;
 const DISK_VERSION = 1;
 
-/** gid -> { curOnAt, items: [{ onAt, offAt, durationMs, source }], dayKey, dayCount, dayMs } */
+/** gid -> { curOnAt, curSource, items: [{ onAt, offAt, durationMs, source }], serverItems: [...], dayKey, dayCount, dayMs } */
 const sessions = new Map();
 
 // 已从磁盘加载过的 accountId（worker 一进程一账号；切换账号时重载）。
@@ -50,9 +50,11 @@ function ensure(gid) {
   if (!id) return null;
   let s = sessions.get(id);
   if (!s) {
-    s = { curOnAt: 0, curSource: '', items: [], dayKey: '', dayCount: 0, dayMs: 0 };
+    s = { curOnAt: 0, curSource: '', items: [], serverItems: [], dayKey: '', dayCount: 0, dayMs: 0 };
     sessions.set(id, s);
   }
+  // 旧版（无 serverItems 字段）读回兼容
+  if (!Array.isArray(s.serverItems)) s.serverItems = [];
   return s;
 }
 
@@ -100,10 +102,22 @@ function loadFromDisk(accountId) {
           durationMs: Number(it.durationMs) > 0 ? Number(it.durationMs) : Number(it.offAt) - Number(it.onAt),
           source: String(it.source || ''),
         }));
+      // 服务端推算段（bot 不在场时错过、读时补出的会话）也持久化积累：
+      // 服务端窗口每次上线只保留最新一段，历史推算段必须逐条留存，不能被覆盖。
+      const serverItems = (Array.isArray(s.serverItems) ? s.serverItems : [])
+        .filter(it => it && Number(it.onAt) > 0 && Number(it.offAt) >= Number(it.onAt))
+        .slice(-MAX_SESSIONS_PER_GID)
+        .map(it => ({
+          onAt: Number(it.onAt),
+          offAt: Number(it.offAt),
+          durationMs: Number(it.durationMs) > 0 ? Number(it.durationMs) : Number(it.offAt) - Number(it.onAt),
+          source: 'server_fallback',
+        }));
       out.set(gid, {
         curOnAt: Number(s.curOnAt) > 0 ? Number(s.curOnAt) : 0,
         curSource: typeof s.curSource === 'string' ? s.curSource : '',
         items,
+        serverItems,
         dayKey: typeof s.dayKey === 'string' ? s.dayKey : '',
         dayCount: Number(s.dayCount) > 0 ? Number(s.dayCount) : 0,
         dayMs: Number(s.dayMs) > 0 ? Number(s.dayMs) : 0,
@@ -124,6 +138,7 @@ function persistToDisk(accountId) {
         curOnAt: s.curOnAt,
         curSource: s.curSource,
         items: s.items.slice(-MAX_SESSIONS_PER_GID),
+        serverItems: (s.serverItems || []).slice(-MAX_SESSIONS_PER_GID),
         dayKey: s.dayKey,
         dayCount: s.dayCount,
         dayMs: s.dayMs,
@@ -188,6 +203,32 @@ function noteOffline(gid, at, source = 'presence') {
   return true;
 }
 
+/**
+ * 记录一段服务端推算会话（bot 不在场时错过的时段，由服务端登录/下线时刻推算）。
+ *
+ * 与实时边沿分开存放（serverItems），但读时合并进 items 展示。
+ * 为什么要单独存：服务端窗口每次只保留最新一段（好友下次上线就把上一段顶掉），
+ * 若只在读时合成，历史推算段会随服务端窗口滚动而消失——用户要求"上一条的
+ * 推算记录也要保留，不能被最新的覆盖"。落盘后逐条积累。
+ *
+ * 幂等：同一 (onAt, offAt) 只记一次，重复读不会重复累加。
+ */
+function noteServerFallback(gid, onAt, offAt, durationMs) {
+  ensureDiskLoaded();
+  const s = ensure(gid);
+  if (!s) return false;
+  const on = Number(onAt) || 0;
+  const off = Number(offAt) || 0;
+  if (!on || !off || off < on) return false;
+  const dur = Number(durationMs) > 0 ? Number(durationMs) : off - on;
+  const dup = s.serverItems.some(it => it.onAt === on && it.offAt === off);
+  if (dup) return false;
+  s.serverItems.push({ onAt: on, offAt: off, durationMs: dur, source: 'server_fallback' });
+  if (s.serverItems.length > MAX_SESSIONS_PER_GID) s.serverItems.shift();
+  persistToDisk(process.env.FARM_ACCOUNT_ID || '');
+  return true;
+}
+
 /** 单好友历史快照。now 用于计算仍在线会话的当前时长。 */
 function getHistory(gid, now = Date.now()) {
   ensureDiskLoaded();
@@ -196,15 +237,27 @@ function getHistory(gid, now = Date.now()) {
   if (!s) return { items: [], online: false, currentMs: 0, todayCount: 0, todayMs: 0, totalCount: 0, totalMs: 0 };
   rollDay(s, now);
   const currentMs = s.curOnAt > 0 ? Math.max(0, now - s.curOnAt) : 0;
-  const totalMs = s.items.reduce((sum, it) => sum + (it.durationMs || 0), 0) + currentMs;
+  // 实时会话与推算会话合并：推算段若与实时段重叠则不重复计（实时优先）
+  const realItems = s.items;
+  const realSpans = realItems.map(it => ({ on: it.onAt, off: it.offAt || now }));
+  const serverItems = (s.serverItems || []).filter(si => {
+    const off = si.offAt || now;
+    return !realSpans.some(r => r.off >= si.onAt && r.on <= off);
+  });
+  const allItems = realItems.concat(serverItems).sort((a, b) => (b.onAt || 0) - (a.onAt || 0));
+  const totalMs = allItems.reduce((sum, it) => sum + (it.durationMs || 0), 0) + currentMs;
+  const today = dayKey(now, now);
+  const todayItems = allItems.filter(it => dayKey(it.onAt, now) === today);
+  const todayMs = todayItems.reduce((sum, it) => sum + (it.durationMs || 0), 0)
+    + (s.curOnAt > 0 && dayKey(s.curOnAt, now) === today ? currentMs : 0);
   return {
-    items: s.items.slice().reverse(), // 最近在上
+    items: allItems, // 最近在上
     online: s.curOnAt > 0,
     since: s.curOnAt || 0,
     currentMs,
-    todayCount: s.dayCount,
-    todayMs: s.dayMs + (s.curOnAt > 0 ? currentMs : 0),
-    totalCount: s.items.length + (s.curOnAt > 0 ? 1 : 0),
+    todayCount: todayItems.length + (s.curOnAt > 0 && dayKey(s.curOnAt, now) === today ? 1 : 0),
+    todayMs,
+    totalCount: allItems.length + (s.curOnAt > 0 ? 1 : 0),
     totalMs,
   };
 }
@@ -241,6 +294,7 @@ module.exports = {
   MAX_SESSIONS_PER_GID,
   noteOnline,
   noteOffline,
+  noteServerFallback,
   getHistory,
   getHistoryFor,
   resetForTest,

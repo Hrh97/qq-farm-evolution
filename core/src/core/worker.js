@@ -1617,7 +1617,9 @@ async function handleApiCall(msg) {
                 // 读在线会话历史：实时边沿优先，服务端证据（lastLoginAt + last_online）兜底佐证。
                 // 只读既有好友缓存/RPC-free 的 friend 快照，不额外发 RPC。
                 const gids = args[0] || [];
-                const realtime = require('../services/friend-online-history').getHistoryFor(gids);
+                const history = require('../services/friend-online-history');
+                const fallback = require('../services/friend-online-history-fallback');
+                const realtime = history.getHistoryFor(gids);
                 let friends = [];
                 try {
                     const { getFriendsList } = require('../services/friend-land-analyzer');
@@ -1625,7 +1627,11 @@ async function handleApiCall(msg) {
                     // 无缓存会发一次共享 RPC；失败降级为空，不破坏"账号未运行也能读"。
                     friends = (await getFriendsList(false)) || [];
                 } catch { friends = []; }
-                result = require('../services/friend-online-history-fallback').mergeWithServerEvidence(realtime, friends);
+                // 服务端窗口逐段留存：服务端只保留最新一段，不落盘则历史推算段会被顶掉
+                try { fallback.recordServerFallbacks(friends, realtime, Date.now(), history); } catch { /* 不影响读 */ }
+                // 留存后重读，推算段已进入 items
+                const merged = fallback.mergeWithServerEvidence(history.getHistoryFor(gids), friends);
+                result = merged;
                 break;
             }
             case 'probeFriendSummaryDrift':
