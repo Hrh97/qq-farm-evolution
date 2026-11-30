@@ -64,7 +64,23 @@ const { auditBagSeedCoverage } = require('./seed-catalog-audit');
 const SELL_BATCH_SIZE = 15;
 
 // 化肥容器上限（小时）
-const FERTILIZER_CONTAINER_LIMIT_HOURS = 990;
+// 上限不再硬编码：官方物品目录里容器（1011 普通 / 1012 有机）的 max_count
+// 是 3599999 秒 = 999.9997 小时。此前硬编码 990 小时，会在容器接近满时
+// 少算约 10 小时余量，把明明装得下的化肥道具（1h/4h/12h）全部跳过
+// （floor(剩余/单件时长) = 0）。实测服务端接受装到 3599999 秒。
+// 这里从目录实读，读不到时回退到 990（保守，宁可不塞也不溢出）。
+const FERTILIZER_CONTAINER_LIMIT_HOURS_FALLBACK = 990;
+
+/** 容器真实上限（小时），按物品目录 max_count 折算；目录缺失时保守回退。 */
+function getFertilizerContainerLimitHours(containerItemId) {
+  const info = getItemById(containerItemId);
+  const maxCount = Number(info && info.max_count);
+  if (Number.isFinite(maxCount) && maxCount > 0) {
+    // max_count 单位为秒（容器存的是剩余秒数）
+    return maxCount / 3600;
+  }
+  return FERTILIZER_CONTAINER_LIMIT_HOURS_FALLBACK;
+}
 
 // 容器物品 ID
 const NORMAL_CONTAINER_ID = 1011;
@@ -408,6 +424,8 @@ async function autoOpenFertilizerGiftPacks() {
     }
 
     const containerHours = getContainerHoursFromBagItems(items);
+    const normalLimitHours = getFertilizerContainerLimitHours(NORMAL_CONTAINER_ID);
+    const organicLimitHours = getFertilizerContainerLimitHours(ORGANIC_CONTAINER_ID);
     let totalUsed = 0;
     let attempted = 0;
     const usedLabels = [];
@@ -417,13 +435,15 @@ async function autoOpenFertilizerGiftPacks() {
       let count = Math.max(0, Number(payload.count) || 0);
       const { type, perItemHours } = getFertilizerItemTypeAndHours(itemId);
 
-      // 自适应调整使用量（不超过容器上限）
+      // 自适应调整使用量（不超过容器真实上限）
       if (type === 'normal' || type === 'organic') {
-        const current = type === 'normal' ? containerHours.normal : containerHours.organic;
-        if (current >= FERTILIZER_CONTAINER_LIMIT_HOURS) continue;
+        const isNormal = type === 'normal';
+        const current = isNormal ? containerHours.normal : containerHours.organic;
+        const limitHours = isNormal ? normalLimitHours : organicLimitHours;
+        if (current >= limitHours) continue;
 
         if (perItemHours > 0) {
-          const maxNeeded = Math.max(0, FERTILIZER_CONTAINER_LIMIT_HOURS - current);
+          const maxNeeded = Math.max(0, limitHours - current);
           const maxByHours = Math.floor(maxNeeded / perItemHours);
           count = Math.max(0, Math.min(count, maxByHours));
           if (count <= 0) continue;
