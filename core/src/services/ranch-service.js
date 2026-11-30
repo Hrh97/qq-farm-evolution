@@ -24,9 +24,10 @@ const FRIEND_SUMMARY_MAX_AGE_MS = 90000;
 const FRIEND_SLOTS = policyTools.SLOTS.flatMap((slot, index) => slot.friend ? [index] : []);
 const AUTOMATION_LABELS = { harvest: '自动收获', produce: '自动生产', clean: '自动清理', claimTasks: '自动领取任务奖励',
   addGrass: '自动补草', place: '自动放养', buy: '自动购买', sell: '自动出售产物',
-  claimMallGift: '自动领取牧场每日礼包',
+  claimMallGift: '自动领取牧场每日礼包', upgrade: '自动升级设施', completeUpgrade: '自动完成设施升级',
   stealFriend: '自动偷取好友牧场产物', cleanFriend: '自动帮好友清理牧场' };
-const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）' : AUTOMATION_LABELS[slot?.action];
+const automaticLabel = slot => slot?.key === 'eggSale' ? '自动出售鸡蛋（任务）'
+  : slot?.upgrade ? '自动升级设施' : AUTOMATION_LABELS[slot?.action];
 const AUTO_STATUS = {
   full: '栏舍已满', no_facility: '没有可用设施', facility_unconfirmed: '设施或空位未确认',
   no_inventory: '没有可放养的库存幼崽', inventory_covers_vacancy: '现有库存已覆盖空位',
@@ -49,6 +50,9 @@ const AUTO_STATUS = {
   scene_busy: '场景正在处理其他操作',
   mall_gift_claimed: '牧场每日礼包已领取', mall_gift_unavailable: '今日暂不可领取牧场礼包',
   mall_gift_unconfirmed: '牧场礼包资格待确认',
+  upgrade_disabled: '设施升级未开启', no_upgrade_target: '没有可升级的设施',
+  upgrade_locked: '设施升级条件尚未满足', upgrade_daily_limit: '今日升级额度已用完',
+  upgrade_cost_too_high: '升级花费超过单笔上限',
 };
 const AUTO_SCAN_REASONS = { RANCH_FARM_PRIORITY: 'farm_priority', RANCH_BUDGET_BUSY: 'request_budget',
   RANCH_SCENE_RECOVERING: 'scene_recovery', RANCH_SHOP_UNAVAILABLE: 'shop_unavailable',
@@ -113,7 +117,6 @@ function automationTarget({ input }, snapshot) {
   return [room?.name, cub && automationItemName(cub), product && automationItemName(product)]
     .filter(Boolean).map(name => String(name).slice(0, 42)).join(' · ');
 }
-
 function automationItems(items) {
   return (items || []).slice(0, 5).map(item => ({ name: automationItemName(item), count: String(item.count) }));
 }
@@ -178,7 +181,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       state.friendCursor ??= state.friendCursors?.stealFriend ?? state.friendCursors?.cleanFriend ?? 0;
       if (!Number.isSafeInteger(state.revision) || state.revision < 0 || !Number.isSafeInteger(state.nextAt) || state.nextAt < 0
         || !Number.isSafeInteger(state.cursor) || state.cursor < 0 || !state.usage || typeof state.usage !== 'object' || Array.isArray(state.usage)
-        || Object.entries(state.usage).some(([key, value]) => !/^(?:(?:buy|place|addGrass|sell):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
+        || Object.entries(state.usage).some(([key, value]) => !/^(?:(?:buy|place|addGrass|sell|upgrade):[1-9]\d*|smartFeed:(?:buy:1007|addGrass:7001))$/.test(key) || !/^\d{1,19}$/.test(String(value)))
         || !Number.isSafeInteger(state.friendNextAt) || state.friendNextAt < 0
         || !Number.isSafeInteger(state.friendCursor) || state.friendCursor < 0)
         throw new Error('Invalid automation record');
@@ -204,10 +207,11 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
     save(data); return { ...data.automation, targetTypes: policyTools.targetTypes };
   }
   function manualReviewOwns(data, slot) {
-    if (!slot?.type && !slot?.feed && !slot?.friend && !['sell', 'claimMallGift'].includes(slot?.action)) return false;
+    if (!slot?.type && !slot?.feed && !slot?.friend && !slot?.upgrade && !['sell', 'claimMallGift'].includes(slot?.action)) return false;
     return data.quotes.some(quote => {
       if (quote.autoRevision !== undefined || quote.status !== 'prepared' || quote.expiresAt <= quoteNow()) return false;
       if (['sell', 'claimMallGift'].includes(slot.action)) return quote.action === slot.action && quote.origin === origin();
+      if (slot.upgrade) return ['upgrade', 'completeUpgrade'].includes(quote.action) && quote.origin === origin();
       if (slot.friend) return friends.actions.has(quote.action) && quote.origin === origin();
       if (slot.feed) return (quote.action === 'addGrass' || (quote.action === 'buy'
         && String(quote.input?.shopId) === policyTools.FEED_SHOP && String(quote.input?.goodsId) === policyTools.FEED_GOODS))
@@ -1344,7 +1348,7 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
       const urgentFeed = feedSlot !== undefined && cursor !== feedSlot && data.lastOperation?.action !== 'addGrass'
         ? policyTools.chooseSmartFeed(state.policy, snapshot) : null;
       const feedFirst = urgentFeed?.urgent && urgentFeed.selected?.action === 'addGrass';
-      const slots = [cursor, ...eligibleSlots.filter(i => i !== cursor && !SLOTS[i].view && !SLOTS[i].type && !SLOTS[i].feed && !SLOTS[i].friend)];
+      const slots = [cursor, ...eligibleSlots.filter(i => i !== cursor && !SLOTS[i].view && !SLOTS[i].type && !SLOTS[i].feed && !SLOTS[i].friend && !SLOTS[i].upgrade)];
       if (feedFirst) slots.unshift(feedSlot);
       for (const slot of slots) {
         const { selected, reason } = policyTools.inspectAction(state.policy, snapshot, slot, fresh.usage);

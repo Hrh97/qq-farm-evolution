@@ -6,7 +6,7 @@ const props = defineProps<{ automation: any, state: any, shops: Record<string, a
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
 watch(() => props.automation, (value) => {
-  draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true } : {}
+  draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true, facilityUpgrade: value.policy.facilityUpgrade === true } : {}
 }, { immediate: true })
 const opened = ref(false)
 watch([opened, () => draft.value.shopId], ([open, id]) => {
@@ -212,6 +212,30 @@ const routineActions = [
               </div>
             </div>
           </details>
+        </section>
+
+        <section class="automation-card automation-upgrade-card" aria-label="自动升级设施">
+          <div class="automation-card-heading">
+            <span class="automation-icon" aria-hidden="true"><span class="i-carbon-arrow-up" /></span>
+            <label class="automation-control automation-card-toggle">
+              <input v-model="draft.facilityUpgrade" class="automation-switch" type="checkbox" role="switch" name="facilityUpgrade">
+              <span>自动升级设施</span>
+            </label>
+          </div>
+          <p class="automation-card-copy">
+            最优策略：先做免费升级（不花钱不占额度），再优先扩栏舍（窝/棚，直接多养增产），同类里挑花费低的先升（回本快），牧草机排在最后。费用、单笔上限与保留金券都满足时才执行，升级期间照常放牧。
+          </p>
+          <p v-if="draft.facilityUpgrade && !draft.enabled" class="automation-note">
+            启用牧场自动化并开始巡检后才会执行。
+          </p>
+          <div v-if="draft.facilityUpgrade" class="automation-grid">
+            <label class="automation-field"><span>每日最多花费（金券）</span><input v-model.number="draft.upgradeDailyLimit" type="number" min="1" max="1000000000" required></label>
+            <label class="automation-field"><span>单笔花费上限（金券）</span><input v-model.number="draft.upgradeMaxCost" type="number" min="0" max="1000000000"></label>
+            <label class="automation-field"><span>至少保留（金券）</span><input v-model.number="draft.upgradeReserve" type="number" min="0" max="1000000000"></label>
+          </div>
+          <p class="automation-note">
+            单笔上限为 0 表示不限；留空保留金券可避免把牧场收益全部花掉。
+          </p>
         </section>
       </div>
 
