@@ -1614,11 +1614,15 @@ async function handleApiCall(msg) {
                 result = await getFriendsList(args[0] === true);
                 break;
             case 'getFriendOnlineHistory': {
-                // 读在线会话历史：实时边沿优先，服务端证据（lastLoginAt + last_online）兜底佐证。
+                // 读在线会话历史：实时边沿优先，服务端证据（last_login + last_online）兜底佐证。
                 // 只读既有好友缓存/RPC-free 的 friend 快照，不额外发 RPC。
-                const gids = args[0] || [];
                 const history = require('../services/friend-online-history');
                 const fallback = require('../services/friend-online-history-fallback');
+                // 请求的 gid 与本地已有历史的 gid 取并集：历史是已发生的事实，
+                // 不该因为重点名单被清空/改动就整段读不出来（曾出现"在线记录又不见了"）。
+                // 名单外但有留存的 gid 也返回，由前端单独分区展示。
+                const requested = Array.isArray(args[0]) ? args[0].filter((g) => Number(g) > 0) : [];
+                const gids = [...new Set([...requested, ...history.listKnownGids()])];
                 const realtime = history.getHistoryFor(gids);
                 let friends = [];
                 try {

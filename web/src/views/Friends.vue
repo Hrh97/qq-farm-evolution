@@ -176,6 +176,31 @@ const watchlistManageItems = computed(() =>
   }),
 )
 
+// 名单外但本地有留存的在线历史（重点名单被移出后，历史仍是已发生的事实，
+// 不该跟着消失）——单独分区展示，不混入重点监控管理块。
+const archivedOnlineHistoryItems = computed(() =>
+  Object.keys(onlineHistory.value || {})
+    .map((key) => Number(key))
+    .filter((gid) => Number.isFinite(gid) && gid > 0 && !watchlistGidSet.value.has(gid))
+    .map((gid) => {
+      const oh: any = onlineHistory.value[String(gid)] || onlineHistory.value[gid] || null
+      const known = friends.value.find((f: any) => Number(f.gid) === gid)
+      const items = Array.isArray(oh?.items) ? oh.items : []
+      return {
+        gid,
+        name: String(known?.name || known?.remark || ''),
+        online: oh?.online === true,
+        currentMs: Number(oh?.currentMs) || 0,
+        todayCount: Number(oh?.todayCount) || 0,
+        todayMs: Number(oh?.todayMs) || 0,
+        totalMs: Number(oh?.totalMs) || 0,
+        sessions: items.slice(0, 20),
+        fallbackCount: items.filter((s: any) => s?.source === 'server_fallback').length,
+      }
+    })
+    .filter((item: any) => item.sessions.length > 0 || item.totalMs > 0),
+)
+
 // 意图通知三态：已生效（Worker 已消费）/ 待应用（账号真实运行中）/
 // 待运行（账号停止，启动后自动应用）。文案以账号实际运行状态为准；
 // notifyAttempted 只表示"尝试过通知"这一事实，不代理运行态，也不代表
@@ -1001,8 +1026,7 @@ async function handleBatchAddKnownFriendGids() {
             暂无重点监控好友；在下方好友列表点"重点"即可添加。
           </div>
 
-          <div v-else class="mt-3 space-y-2">
-            <div
+          <div v-else class="mt-3 space-y-2">            <div
               v-for="item in watchlistManageItems"
               :key="item.gid"
               class="rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-700/50"
@@ -1087,6 +1111,55 @@ async function handleBatchAddKnownFriendGids() {
           <p class="mt-3 text-xs text-gray-400">
             好友删除后连续三次进门被拒才会暂停，且只暂停普通基线巡田；在线、活跃、观察窗、成熟到点与手动操作照常，真实进门成功自动恢复。
           </p>
+        </div>
+
+        <!-- 已移出重点名单但本地仍有留存的在线历史：历史是已发生的事实，不随名单消失 -->
+        <div v-if="archivedOnlineHistoryItems.length > 0" class="rounded-lg bg-white p-4 shadow dark:bg-gray-800">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="text-sm font-medium text-gray-800 dark:text-gray-200">已移出但有留存的在线记录</span>
+              <span class="ml-2 text-xs text-gray-400">{{ archivedOnlineHistoryItems.length }} 个</span>
+            </div>
+          </div>
+          <p class="mt-1 text-xs text-gray-400">
+            这些好友已不在重点监控名单里，但本地还留着当时记录的上线/下线时段；重新加回重点后记录会并回去。
+          </p>
+          <div class="mt-3 space-y-2">
+            <div
+              v-for="item in archivedOnlineHistoryItems"
+              :key="item.gid"
+              class="rounded-lg bg-gray-50 px-3 py-2 dark:bg-gray-700/50"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="min-w-0 flex flex-wrap items-center gap-2">
+                  <span class="min-w-0 text-sm font-medium text-gray-800 [overflow-wrap:anywhere] dark:text-gray-200">
+                    {{ item.name || `GID:${item.gid}` }}
+                  </span>
+                  <span
+                    v-if="item.online"
+                    class="inline-flex items-center gap-1 rounded bg-green-100 px-1.5 py-0.5 text-xs text-green-600 dark:bg-green-900/30 dark:text-green-400"
+                  >
+                    <span class="inline-block h-1.5 w-1.5 rounded-full bg-green-500" />在线中 · {{ formatOnlineDuration(item.currentMs) }}
+                  </span>
+                </div>
+                <span class="text-xs text-gray-400">累计 {{ formatOnlineDuration(item.totalMs) }}</span>
+              </div>
+              <div v-if="item.sessions.length > 0" class="mt-2 space-y-1">
+                <div
+                  v-for="(s, idx) in item.sessions"
+                  :key="idx"
+                  class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
+                >
+                  <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
+                  <span>{{ formatOnlineTime(s.onAt) }}</span>
+                  <span class="text-gray-400">→</span>
+                  <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>
+                  <span class="rounded bg-gray-200 px-1.5 py-0.5 dark:bg-gray-600">在线 {{ formatOnlineDuration(s.durationMs || s.offAt - s.onAt || 0) }}</span>
+                  <span v-if="s.source === 'server_fallback'" class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">推算</span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div v-if="friends.length === 0" class="rounded-lg bg-white p-8 text-center text-gray-500 shadow dark:bg-gray-800">

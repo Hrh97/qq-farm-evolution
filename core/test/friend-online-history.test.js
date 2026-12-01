@@ -78,3 +78,24 @@ test('接线：controller 暴露 /api/friend-online-history 端点', () => {
   const routes = fs.readFileSync(path.join(__dirname, '../src/controllers/admin-friend-routes.js'), 'utf8');
   assert.match(routes, /\/api\/friend-online-history/, 'controller 应注册历史端点');
 });
+
+test('listKnownGids：返回本地已有历史的 gid，名单清空后历史仍可定位', () => {
+  hist.resetForTest();
+  const t0 = 1_700_000_000_000;
+  hist.noteOnline(111, t0); hist.noteOffline(111, t0 + 5_000);
+  hist.noteOnline(222, t0); hist.noteOffline(222, t0 + 7_000);
+  const known = hist.listKnownGids().sort((a, b) => a - b);
+  assert.deepEqual(known, [111, 222], '应返回全部有历史的 gid');
+  // 模拟"重点名单被清空"：调用方不再传任何 gid，靠 listKnownGids 兜底仍能读回
+  const recovered = hist.getHistoryFor(hist.listKnownGids(), t0 + 10_000);
+  assert.equal(recovered[111].totalMs, 5_000);
+  assert.equal(recovered[222].totalMs, 7_000);
+  hist.resetForTest();
+  assert.deepEqual(hist.listKnownGids(), [], '清空后应为空');
+});
+
+test('接线：worker 读取时取请求 gid 与本地已知 gid 的并集（名单清空不丢历史）', () => {
+  const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
+  assert.match(worker, /listKnownGids/, 'worker 应调用 listKnownGids 兜底');
+  assert.match(worker, /new Set\(\[\.\.\.requested, \.\.\.history\.listKnownGids\(\)\]\)/, '应取请求 gid 与已知 gid 的并集');
+});

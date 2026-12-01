@@ -273,6 +273,19 @@ function getHistoryFor(gids, now = Date.now()) {
   return out;
 }
 
+/**
+ * 列出本地已有历史记录的所有 gid。
+ *
+ * 为什么要它：在线历史是"已经发生过的事实"，不该随监控名单变化而消失。
+ * 重点名单被清空/改动后，若读取仍只按名单取 gid，磁盘里留存的历史就读不出来
+ * （表现为"在线记录又不见了"）。调用方可在名单为空时用本列表兜底，
+ * 保证历史随时可查、随时可恢复。
+ */
+function listKnownGids() {
+  ensureDiskLoaded();
+  return [...sessions.keys()].filter((id) => id > 0);
+}
+
 function resetForTest() {
   sessions.clear();
   diskLoadedAccount = null;
@@ -297,6 +310,7 @@ module.exports = {
   noteServerFallback,
   getHistory,
   getHistoryFor,
+  listKnownGids,
   resetForTest,
   capsule,
   restore,
