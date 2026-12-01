@@ -66,6 +66,30 @@ function createAutoCodeRefreshService(deps) {
   const onWxCredentialDefinitivelyInvalid = typeof deps.onWxCredentialDefinitivelyInvalid === 'function'
     ? deps.onWxCredentialDefinitivelyInvalid
     : null;
+  // 自动重登熔断/失败时的下线通知回调（由 runtime-engine 注入 triggerOfflineReminder）。
+  // 熔断发生在模块内部的定时任务中，Worker 管理器看不到，必须在这里通知，
+  // 否则账号静默躺平、用户毫不知情（2026-12-01 实机：熔断 4 小时无通知）。
+  const onAutoReloginBlocked = typeof deps.onAutoReloginBlocked === 'function'
+    ? deps.onAutoReloginBlocked
+    : null;
+  // 同一账号熔断只通知一次，成功恢复后重置，避免反复推送骚扰。
+  const blockedNotified = new Set();
+  function notifyReloginBlocked(account, reason, detail) {
+    if (!account || !onAutoReloginBlocked) return;
+    const key = String(account.id);
+    if (blockedNotified.has(key)) return;
+    blockedNotified.add(key);
+    try {
+      Promise.resolve(onAutoReloginBlocked({
+        accountId: key,
+        accountName: account.name,
+        username: account.username,
+        reason: `auto_relogin_blocked:${reason}`,
+        offlineMs: 0,
+        detail,
+      })).catch(() => { /* 通知失败不影响熔断逻辑 */ });
+    } catch { /* 通知异常同样吞掉 */ }
+  }
   const keepCredentialAlive = typeof deps.keepWxCredentialAlive === 'function'
     ? deps.keepWxCredentialAlive
     : wxLoginAdapter.keepWxCredentialAlive;
@@ -308,6 +332,7 @@ function createAutoCodeRefreshService(deps) {
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES)) {
       addAccountLog('auto_relogin_blocked', '自动重登已熔断，请检查网络或重新扫码',
         account.id, account.name, { reason, ...recovery });
+      notifyReloginBlocked(account, reason, '自动重登已熔断');
       return false;
     }
     if (recovery) {
@@ -369,6 +394,8 @@ function createAutoCodeRefreshService(deps) {
       });
       if (recovery) recovery.failures = 0;
       definitiveCredentialFailures.delete(String(accountId));
+      // 恢复成功：解除熔断通知去重，下次再熔断能重新提醒。
+      blockedNotified.delete(String(accountId));
       return true;
     } catch (err) {
       if (!stillCurrent()) return false;
@@ -377,6 +404,7 @@ function createAutoCodeRefreshService(deps) {
         blockCredential(accountId);
         addAccountLog('auto_relogin_blocked', '微信授权已明确失效，请重新扫码后再继续自动登录',
           account.id, account.name, { reason });
+        notifyReloginBlocked(account, reason, '微信授权已明确失效');
       }
       recordEvolutionIssue('code_refresh_failed', 'error');
       addAccountLog('auto_code_refresh_failed', `自动刷新 Code 失败: ${  err.message}`,
@@ -642,6 +670,7 @@ function createAutoCodeRefreshService(deps) {
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
       addAccountLog('auto_relogin_blocked', '自动重登次数已达上限，请检查网络或重新扫码',
         account.id, account.name, { reason, ...recovery });
+      notifyReloginBlocked(account, reason, '自动重登次数已达上限');
       return false;
     }
     const taskName = `relogin_${String(accountId || '')}`;

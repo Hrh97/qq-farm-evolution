@@ -169,7 +169,10 @@ function createRuntimeEngine(options = {}) {
         // 仅微信账号凭据被服务端判定明确失效时通知一次；回调内部自带
         // 平台过滤与去重，异常不影响保活/错误预算。
         onWxCredentialDefinitivelyInvalid: (accountId) =>
-            getSharedWxLoginReminder().noteCredentialInvalid(accountId)
+            getSharedWxLoginReminder().noteCredentialInvalid(accountId),
+        // 自动重登熔断/换码失败时发下线通知（微信失效已由重扫提醒认领，
+        // triggerOfflineReminder 内部的 shouldSkip 会去重，不会重复推送）。
+        onAutoReloginBlocked: (params) => triggerOfflineReminder(params)
     });
 
     // 创建 Worker 管理器

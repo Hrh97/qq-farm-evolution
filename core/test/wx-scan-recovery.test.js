@@ -41,13 +41,14 @@ const reminderModule = require('../src/services/wx-login-reminder');
 
 // ── 1. 真实 auto-code-refresh + fake scheduler：预算与节奏 ──
 
-function schedulerFixture(t, { id, codeResult }) {
+function schedulerFixture(t, { id, codeResult, onAutoReloginBlocked } = {}) {
   const account = {
     id, name: `Fixture-${id}`, wxid: `wx-${id}`, platform: 'wx',
     loginBuffer: `buffer-${id}`, refreshtoken: `refresh-${id}`,
     wxCredentialExpiresAt: Date.now() + 2 * 3600000, autoLogin: true,
   };
   const counters = { codeCalls: 0, restarts: 0, writes: 0, blocked: [] };
+  const blockedNotices = [];
   const original = adapter.getFarmCode;
   adapter.getFarmCode = async () => {
     counters.codeCalls += 1;
@@ -67,9 +68,10 @@ function schedulerFixture(t, { id, codeResult }) {
     getCredentialKeepaliveDelayMs: () => 10_000_000,
     log: () => {},
     addAccountLog: (action) => { if (action === 'auto_relogin_blocked') counters.blocked.push(action); },
+    onAutoReloginBlocked: onAutoReloginBlocked || (params => blockedNotices.push(params)),
   });
   t.after(() => { svc.stopAccount(id); adapter.getFarmCode = original; });
-  return { account, counters, svc };
+  return { account, counters, svc, blockedNotices };
 }
 
 const flush = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
@@ -157,6 +159,42 @@ test('间隔超过窗口的恢复不累积熔断（服务端偶发踢号场景�
   }
   assert.equal(counters.restarts, 8, '8 次独立掉线都应恢复');
   assert.equal(counters.blocked.length, 0, '间隔超过窗口的成功恢复不该触发熔断');
+});
+
+test('熔断时发送下线通知，同一账号去重，成功后重置可再次通知', async (t) => {
+  // 2026-12-01 实机：熔断 4 小时期间零通知，用户完全不知情。
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const id = 'sched-notify';
+  let fail = true;
+  const { counters, svc, blockedNotices } = schedulerFixture(t, {
+    id,
+    codeResult: () => (fail ? new Error('connect ETIMEDOUT upstream')
+      : { Success: true, Data: { code: 'fixture-code' } }),
+  });
+  const reason = 'ws_400';
+  // 连续 3 次失败触发 failures 熔断
+  assert.equal(svc.scheduleRelogin(id, reason), true);
+  t.mock.timers.tick(60_000); await flush();
+  t.mock.timers.tick(60_000); await flush();
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(counters.codeCalls, 3);
+  assert.ok(counters.blocked.length >= 1, '熔断应记录');
+  assert.equal(blockedNotices.length, 1, '熔断应发一次下线通知');
+  assert.match(blockedNotices[0].reason, /auto_relogin_blocked/);
+  // 熔断期内再次排程被拒，不重复通知
+  assert.equal(svc.scheduleRelogin(id, reason), false);
+  assert.equal(blockedNotices.length, 1, '同一账号熔断只通知一次');
+  // 成功恢复后重置去重标记
+  fail = false;
+  assert.equal(await svc.refreshAccountCode(id, 'manual_relogin'), true);
+  // 再次失败熔断应能重新通知
+  fail = true;
+  t.mock.timers.tick(20 * 60_000); // 跨过重置窗口
+  assert.equal(svc.scheduleRelogin(id, reason), true);
+  t.mock.timers.tick(60_000); await flush();
+  t.mock.timers.tick(60_000); await flush();
+  t.mock.timers.tick(60_000); await flush();
+  assert.equal(blockedNotices.length, 2, '恢复后再次熔断应重新通知');
 });
 
 // ── 2. Worker 连接态收口时间门（真实 reminder 服务 + 真实注册表文件） ──
