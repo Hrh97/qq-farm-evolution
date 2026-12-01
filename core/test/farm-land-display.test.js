@@ -7,7 +7,8 @@ const {
   getDisplayLandContext,
   getCurrentPhase,
   getQixiDewStatus,
-  analyzeLands
+  analyzeLands,
+  summarizeLandDetails
 } = require('../src/services/farm-land-analyzer');
 
 test('qixi dew field_40 exposes applied state and keeps the server reward value', () => {
@@ -233,4 +234,40 @@ test('land analysis caches every maturity wall clock and all earliest target ids
     { landId: 3, matureAtSec: now + 12 },
     { landId: 4, matureAtSec: now - 1 },
   ]);
+});
+
+// 在途经验估算：面板升级时间用它修正纯历史平均的偏差。
+test('pending exp counts growing and harvestable lands by plant config exp', () => {
+  const summary = summarizeLandDetails([
+    { unlocked: true, status: 'growing', plantId: 1020004, matureInSec: 600, currentSeason: 1, totalSeason: 1 },
+    { unlocked: true, status: 'harvestable', plantId: 1020005, matureInSec: 0, currentSeason: 1, totalSeason: 1 },
+    { unlocked: true, status: 'empty', plantId: 0, matureInSec: 0 },
+    { unlocked: false, status: 'locked', plantId: 1020010, matureInSec: 100 },
+  ]);
+  // 玉米 82 + 土豆 128；空地与未解锁不计
+  assert.equal(summary.pendingExp, 82 + 128);
+  assert.equal(summary.pendingLandCount, 2);
+  assert.equal(summary.pendingNextMatureInSec, 600);
+  assert.equal(summary.growing, 1);
+  assert.equal(summary.harvestable, 1);
+});
+
+test('pending exp counts only the remaining seasons of a multi-season crop', () => {
+  const summary = summarizeLandDetails([
+    { unlocked: true, status: 'growing', plantId: 1020004, matureInSec: 300, currentSeason: 2, totalSeason: 2 },
+  ]);
+  // 第二季已是最后一季，只计一次收获经验，不把第一季再算一遍
+  assert.equal(summary.pendingExp, 82);
+  assert.equal(summary.pendingNextMatureInSec, 300);
+});
+
+test('pending exp ignores lands without a known plant exp', () => {
+  const summary = summarizeLandDetails([
+    { unlocked: true, status: 'growing', plantId: 0, matureInSec: 100 },
+    { unlocked: true, status: 'dead', plantId: 1020004, matureInSec: 0 },
+  ]);
+  assert.equal(summary.pendingExp, 0);
+  assert.equal(summary.pendingLandCount, 0);
+  assert.equal(summary.pendingNextMatureInSec, 0);
+  assert.equal(summary.dead, 1);
 });

@@ -10,6 +10,7 @@ import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
 import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
+import { useFarmStore } from '@/stores/farm'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
 import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory } from '@/utils/automation-observability'
@@ -18,6 +19,7 @@ import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/ut
 const statusStore = useStatusStore()
 const accountStore = useAccountStore()
 const bagStore = useBagStore()
+const farmStore = useFarmStore()
 const toastStore = useToastStore()
 
 const {
@@ -254,25 +256,50 @@ const expRate = computed(() => {
   return `${Math.floor(rate)}/小时`
 })
 
+function formatLevelEta(minutes: number) {
+  if (minutes < 60)
+    return `约 ${Math.ceil(minutes)} 分钟后升级`
+  return `约 ${(minutes / 60).toFixed(1)} 小时后升级`
+}
+
 const timeToLevel = computed(() => {
   const gain = status.value?.sessionExpGained || 0
   const uptime = status.value?.uptime || 0
   const current = status.value?.levelProgress?.current || 0
   const needed = status.value?.levelProgress?.needed || 0
-
-  if (!needed || !uptime || gain <= 0)
+  const expNeeded = Math.max(0, needed - current)
+  if (!needed || expNeeded <= 0)
     return ''
 
-  const ratePerHour = gain / (uptime / 3600)
+  const ratePerHour = uptime > 0 && gain > 0 ? gain / (uptime / 3600) : 0
+  // 在途作物经验：已种未收的地块按配置经验累加。纯历史平均在集中成熟前后
+  // 偏差大（重启后速率归零、地里压着一批经验时尤其明显），这里把在途经验
+  // 按「最近一批成熟时刻 + 之后按历史速率」折算，有在途数据时优先用它。
+  const pendingExp = Number(farmStore.summary?.pendingExp) || 0
+  const pendingNextSec = Number(farmStore.summary?.pendingNextMatureInSec) || 0
+  if (pendingExp > 0) {
+    const minutesToNext = pendingNextSec / 60
+    if (pendingExp >= expNeeded)
+      return formatLevelEta(minutesToNext)
+    if (ratePerHour > 0)
+      return formatLevelEta(minutesToNext + (expNeeded - pendingExp) / (ratePerHour / 60))
+    // 有在途经验但还没攒出历史速率（刚重启）：只报在途能覆盖的部分
+    return `在途 ${pendingExp} 经验，约 ${Math.ceil(minutesToNext)} 分钟后到账`
+  }
+
   if (ratePerHour <= 0)
     return ''
+  return formatLevelEta(expNeeded / (ratePerHour / 60))
+})
 
-  const expNeeded = Math.max(0, needed - current)
-  const minsToLevel = expNeeded / (ratePerHour / 60)
-
-  if (minsToLevel < 60)
-    return `约 ${Math.ceil(minsToLevel)} 分钟后升级`
-  return `约 ${(minsToLevel / 60).toFixed(1)} 小时后升级`
+// 有在途作物经验时标注口径，避免和纯历史平均混为一谈
+const levelEtaLabel = computed(() => (Number(farmStore.summary?.pendingExp) || 0) > 0 ? '含在途估算' : '历史效率估算')
+const levelEtaTitle = computed(() => {
+  const pendingExp = Number(farmStore.summary?.pendingExp) || 0
+  const pendingCount = Number(farmStore.summary?.pendingLandCount) || 0
+  if (pendingExp > 0)
+    return `已计入 ${pendingCount} 块地在途作物的 ${pendingExp} 经验（按配置经验与剩余季次估算，实际收获可能因被偷或变异有偏差）`
+  return '按本次运行已获得经验的平均速度估算，未计入尚未收获作物的经验；集中成熟时可能有较大偏差。'
 })
 
 const fertilizerNormal = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 1011))
@@ -776,6 +803,13 @@ async function refresh(forceReloadLogs = false) {
   // 仅在账号运行且连接稳定后再拉背包，避免启动阶段出现 500。
   await refreshBag()
   await fetchDailyEvents()
+  // 在途经验估算用：地块 60 秒缓存，失败不打断面板刷新
+  if (account.running) {
+    try {
+      await farmStore.fetchLands(currentAccountId.value, 'consumer')
+    }
+    catch {}
+  }
 }
 
 function syncRealtimeAccount() {
@@ -973,7 +1007,7 @@ useIntervalFn(updateCountdowns, 1000)
           </div>
           <div class="mt-2 flex justify-between text-xs text-gray-400">
             <span>效率: {{ expRate }}</span>
-            <span v-if="timeToLevel" title="按本次运行已获得经验的平均速度估算，未计入尚未收获作物的经验；集中成熟时可能有较大偏差。">历史效率估算：{{ timeToLevel }}</span>
+            <span v-if="timeToLevel" :title="levelEtaTitle">{{ levelEtaLabel }}：{{ timeToLevel }}</span>
           </div>
         </div>
       </div>

@@ -207,8 +207,13 @@ function isOccupiedSlaveLand(land, landMap) {
 function summarizeLandDetails(lands) {
   const summary = {
     harvestable: 0, growing: 0, empty: 0, dead: 0,
-    needWater: 0, needWeed: 0, needBug: 0
+    needWater: 0, needWeed: 0, needBug: 0,
+    // 在途作物经验：已种但未收获的地块，按植物配置经验逐块累加。
+    // 供面板升级时间估算用——纯历史平均在集中成熟前后会大幅偏离。
+    // 多季作物只计剩余季次（totalSeason - currentSeason + 1），避免把已收过的季次再算一遍。
+    pendingExp: 0, pendingLandCount: 0, pendingNextMatureInSec: 0
   };
+  let nextMature = 0;
   for (const land of (Array.isArray(lands) ? lands : [])) {
     if (!land || !land.unlocked) continue;
     const status = String(land.status || '');
@@ -220,7 +225,21 @@ function summarizeLandDetails(lands) {
     if (land.needWater) summary.needWater++;
     if (land.needWeed) summary.needWeed++;
     if (land.needBug) summary.needBug++;
+
+    if (status === 'growing' || status === 'harvestable') {
+      const plantExp = Math.max(0, toNum(getPlantExp(toNum(land.plantId))));
+      if (plantExp > 0) {
+        const totalSeason = Math.max(1, toNum(land.totalSeason));
+        const currentSeason = Math.min(totalSeason, Math.max(1, toNum(land.currentSeason)));
+        const remainingSeasons = totalSeason - currentSeason + 1;
+        summary.pendingExp += plantExp * remainingSeasons;
+        summary.pendingLandCount++;
+        const matureInSec = Math.max(0, toNum(land.matureInSec));
+        if (matureInSec > 0 && (nextMature === 0 || matureInSec < nextMature)) nextMature = matureInSec;
+      }
+    }
   }
+  summary.pendingNextMatureInSec = nextMature;
   return summary;
 }
 
@@ -664,6 +683,7 @@ function invalidatePanelLandsCache() {
 }
 
 module.exports = {
+  summarizeLandDetails,
   getCurrentPhase,
   convertServerPhaseToClient,
   buildLandMap,
