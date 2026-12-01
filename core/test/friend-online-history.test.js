@@ -8,6 +8,7 @@ const hist = require('../src/services/friend-online-history');
 test('上线→下线生成一段会话，时长正确', () => {
   hist.resetForTest();
   const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000); // 裁剪基准对齐造数时间，避免历史时间戳被 31 天保留期误裁
   assert.equal(hist.noteOnline(123, t0, 'presence_online'), true);
   assert.equal(hist.noteOnline(123, t0 + 100, 'at_home'), false, '已在会话中的重复上线应被忽略');
   assert.equal(hist.noteOffline(123, t0 + 90_000, 'last_online'), true);
@@ -42,6 +43,7 @@ test('无在途会话的下线边沿被忽略', () => {
 test('每段会话独立，最近在上；今日计数累加', () => {
   hist.resetForTest();
   const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000);
   hist.noteOnline(1, t0); hist.noteOffline(1, t0 + 10_000);
   hist.noteOnline(1, t0 + 20_000); hist.noteOffline(1, t0 + 35_000);
   const h = hist.getHistory(1, t0 + 40_000);
@@ -54,6 +56,7 @@ test('每段会话独立，最近在上；今日计数累加', () => {
 test('批量查询与 per-gid 隔离', () => {
   hist.resetForTest();
   const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000);
   hist.noteOnline(11, t0); hist.noteOffline(11, t0 + 5_000);
   hist.noteOnline(22, t0); hist.noteOffline(22, t0 + 7_000);
   const all = hist.getHistoryFor([11, 22, 33], t0 + 10_000);
@@ -82,6 +85,7 @@ test('接线：controller 暴露 /api/friend-online-history 端点', () => {
 test('listKnownGids：返回本地已有历史的 gid，名单清空后历史仍可定位', () => {
   hist.resetForTest();
   const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000);
   hist.noteOnline(111, t0); hist.noteOffline(111, t0 + 5_000);
   hist.noteOnline(222, t0); hist.noteOffline(222, t0 + 7_000);
   const known = hist.listKnownGids().sort((a, b) => a - b);
@@ -98,4 +102,22 @@ test('接线：worker 读取时取请求 gid 与本地已知 gid 的并集（名
   const worker = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
   assert.match(worker, /listKnownGids/, 'worker 应调用 listKnownGids 兜底');
   assert.match(worker, /new Set\(\[\.\.\.requested, \.\.\.history\.listKnownGids\(\)\]\)/, '应取请求 gid 与已知 gid 的并集');
+});
+
+test('保留期：超过 31 天的会话被裁掉，31 天内的保留', () => {
+  hist.resetForTest();
+  const now = Date.now();
+  // 注入固定时钟，使裁剪基准与造数基准一致（真实时钟会让历史回放时间戳误判）
+  hist.setRetentionClock(() => now);
+  const day = 24 * 60 * 60 * 1000;
+  // 40 天前的段：应被裁
+  hist.noteOnline(5, now - 40 * day); hist.noteOffline(5, now - 40 * day + 60_000);
+  // 20 天前的段：应保留
+  hist.noteOnline(5, now - 20 * day); hist.noteOffline(5, now - 20 * day + 60_000);
+  // 刚结束的段：应保留
+  hist.noteOnline(5, now - 120_000); hist.noteOffline(5, now - 60_000);
+  const h = hist.getHistory(5, now);
+  assert.equal(h.items.length, 2, '只保留 31 天内的两段');
+  assert.ok(h.items.every(it => it.offAt >= now - 31 * day), '保留的段都在 31 天内');
+  hist.resetForTest();
 });

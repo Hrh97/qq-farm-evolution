@@ -21,7 +21,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-const MAX_SESSIONS_PER_GID = 30;
+const MAX_SESSIONS_PER_GID = 30; // 保留作兜底上限，实际裁剪以时间为准
+const RETENTION_MS = 31 * 24 * 60 * 60 * 1000; // 保留最近 31 天的会话
+// 裁剪基准：默认真实当前时间。测试可注入固定时钟，避免历史回放时间戳被误判为"超过 31 天"
+let nowFn = () => Date.now();
+function retentionNow() { return nowFn(); }
 const DISK_VERSION = 1;
 
 /** gid -> { curOnAt, curSource, items: [{ onAt, offAt, durationMs, source }], serverItems: [...], dayKey, dayCount, dayMs } */
@@ -33,6 +37,16 @@ let diskLoadedAccount = null;
 function toNum(v) {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 按保留期裁剪会话：丢掉下线时刻早于 now-31天 的段，同时兜底不超过条数上限。
+ * 仍在线的会话（offAt=0）不按时间裁，只受条数上限约束。
+ */
+function pruneItems(items, now) {
+  const cutoff = now - RETENTION_MS;
+  const kept = (items || []).filter(it => !it || !Number(it.offAt) || Number(it.offAt) >= cutoff);
+  return kept.slice(-MAX_SESSIONS_PER_GID);
 }
 
 function dayKey(ts) {
@@ -93,10 +107,10 @@ function loadFromDisk(accountId) {
       const gid = toNum(entry && entry.gid);
       const s = entry && entry.state;
       if (!gid || !s || !Array.isArray(s.items)) continue;
-      const items = s.items
-        .filter(it => it && Number(it.onAt) > 0 && Number(it.offAt) >= Number(it.onAt))
-        .slice(-MAX_SESSIONS_PER_GID)
-        .map(it => ({
+      const items = pruneItems(
+        s.items.filter(it => it && Number(it.onAt) > 0 && Number(it.offAt) >= Number(it.onAt)),
+        retentionNow(),
+      ).map(it => ({
           onAt: Number(it.onAt),
           offAt: Number(it.offAt),
           durationMs: Number(it.durationMs) > 0 ? Number(it.durationMs) : Number(it.offAt) - Number(it.onAt),
@@ -104,10 +118,11 @@ function loadFromDisk(accountId) {
         }));
       // 服务端推算段（bot 不在场时错过、读时补出的会话）也持久化积累：
       // 服务端窗口每次上线只保留最新一段，历史推算段必须逐条留存，不能被覆盖。
-      const serverItems = (Array.isArray(s.serverItems) ? s.serverItems : [])
-        .filter(it => it && Number(it.onAt) > 0 && Number(it.offAt) >= Number(it.onAt))
-        .slice(-MAX_SESSIONS_PER_GID)
-        .map(it => ({
+      const serverItems = pruneItems(
+        (Array.isArray(s.serverItems) ? s.serverItems : [])
+          .filter(it => it && Number(it.onAt) > 0 && Number(it.offAt) >= Number(it.onAt)),
+        retentionNow(),
+      ).map(it => ({
           onAt: Number(it.onAt),
           offAt: Number(it.offAt),
           durationMs: Number(it.durationMs) > 0 ? Number(it.durationMs) : Number(it.offAt) - Number(it.onAt),
@@ -137,8 +152,8 @@ function persistToDisk(accountId) {
       rows.push({ gid, state: {
         curOnAt: s.curOnAt,
         curSource: s.curSource,
-        items: s.items.slice(-MAX_SESSIONS_PER_GID),
-        serverItems: (s.serverItems || []).slice(-MAX_SESSIONS_PER_GID),
+        items: pruneItems(s.items, retentionNow()),
+        serverItems: pruneItems(s.serverItems || [], retentionNow()),
         dayKey: s.dayKey,
         dayCount: s.dayCount,
         dayMs: s.dayMs,
@@ -196,7 +211,7 @@ function noteOffline(gid, at, source = 'presence') {
   const durationMs = offAt - s.curOnAt;
   s.items.push({ onAt: s.curOnAt, offAt, durationMs, source: s.curSource || source });
   s.dayMs += durationMs;
-  if (s.items.length > MAX_SESSIONS_PER_GID) s.items.shift();
+  s.items = pruneItems(s.items, retentionNow());
   s.curOnAt = 0;
   s.curSource = '';
   persistToDisk(process.env.FARM_ACCOUNT_ID || '');
@@ -224,7 +239,7 @@ function noteServerFallback(gid, onAt, offAt, durationMs) {
   const dup = s.serverItems.some(it => it.onAt === on && it.offAt === off);
   if (dup) return false;
   s.serverItems.push({ onAt: on, offAt: off, durationMs: dur, source: 'server_fallback' });
-  if (s.serverItems.length > MAX_SESSIONS_PER_GID) s.serverItems.shift();
+  s.serverItems = pruneItems(s.serverItems, retentionNow());
   persistToDisk(process.env.FARM_ACCOUNT_ID || '');
   return true;
 }
@@ -289,7 +304,11 @@ function listKnownGids() {
 function resetForTest() {
   sessions.clear();
   diskLoadedAccount = null;
+  nowFn = () => Date.now();
 }
+
+/** 测试注入裁剪基准时钟（如历史回放场景），生产不调用。 */
+function setRetentionClock(fn) { nowFn = typeof fn === 'function' ? fn : () => Date.now(); }
 
 /** 持久化胶囊（固定 keys，Map 容器交给 restoreContainer 恢复，对齐 friend-activity.js）。 */
 function capsule() {
@@ -312,6 +331,7 @@ module.exports = {
   getHistoryFor,
   listKnownGids,
   resetForTest,
+  setRetentionClock,
   capsule,
   restore,
   // 供持久化测试使用；生产不调用

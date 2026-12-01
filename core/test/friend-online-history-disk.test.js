@@ -28,6 +28,7 @@ test('上线/下线边沿原子落盘到按账号隔离的文件', () => {
   const file = hist._disk.diskFilePath('disktest-account');
   assert.ok(file && file.includes('friend-online-history'), '落盘路径应在 friend-online-history 子目录');
   const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000); // 裁剪基准对齐造数时间
   hist.noteOnline(555, t0, 'presence_online');
   hist.noteOffline(555, t0 + 60_000, 'last_online');
   assert.ok(fs.existsSync(file), '文件应存在');
@@ -44,6 +45,8 @@ test('冷启动（内存清空）能从磁盘读回会话', () => {
   // 模拟 worker 重启：清内存与磁盘加载标记，保留磁盘文件；
   // getHistory 会触发 ensureDiskLoaded 从磁盘读回。
   hist.resetForTest();
+  // 读回时的裁剪基准也要对齐造数时间，否则 2023 年的历史段会被 31 天保留期裁掉
+  hist.setRetentionClock(() => 1_700_000_100_000);
   const h = hist.getHistoryFor([555], 1_700_000_100_000);
   assert.equal(h[555].totalCount, 1, '读回磁盘后应有 1 段');
   assert.equal(h[555].totalMs, 60_000);
