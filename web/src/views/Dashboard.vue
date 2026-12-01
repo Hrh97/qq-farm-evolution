@@ -11,7 +11,9 @@ import BaseSelect from '@/components/ui/BaseSelect.vue'
 import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useFarmStore } from '@/stores/farm'
+import { useSettingStore } from '@/stores/setting'
 import { useStatusStore } from '@/stores/status'
+import { estimateLevelEta, formatLevelEta } from '@/utils/level-eta'
 import { useToastStore } from '@/stores/toast'
 import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory } from '@/utils/automation-observability'
 import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
@@ -20,6 +22,7 @@ const statusStore = useStatusStore()
 const accountStore = useAccountStore()
 const bagStore = useBagStore()
 const farmStore = useFarmStore()
+const settingStore = useSettingStore()
 const toastStore = useToastStore()
 
 const {
@@ -256,51 +259,84 @@ const expRate = computed(() => {
   return `${Math.floor(rate)}/小时`
 })
 
-function formatLevelEta(minutes: number) {
-  if (minutes < 60)
-    return `约 ${Math.ceil(minutes)} 分钟后升级`
-  return `约 ${(minutes / 60).toFixed(1)} 小时后升级`
+// 当前策略对应的排行榜排序键。preferred/level 不走排行，预测时不外推下一茬。
+const STRATEGY_SORT: Record<string, string> = {
+  max_exp: 'exp',
+  max_fert_exp: 'fert',
+  max_profit: 'profit',
+  max_fert_profit: 'fert_profit',
 }
 
-const timeToLevel = computed(() => {
+// 排行榜 + 商店可买清单缓存：策略不变时 5 分钟内复用
+const rankingCache = ref<{ sort: string, at: number, rows: any[], buyable: number[] }>({ sort: '', at: 0, rows: [], buyable: [] })
+
+async function loadRanking(sort: string) {
+  const cache = rankingCache.value
+  if (cache.sort === sort && Date.now() - cache.at < 5 * 60 * 1000)
+    return
+  const headers = { 'x-account-id': currentAccountId.value }
+  try {
+    const [rankRes, seedRes] = await Promise.all([
+      api.get(`/api/analytics?sort=${sort}`, { headers }),
+      api.get('/api/seeds', { headers }).catch(() => null),
+    ])
+    const rows = rankRes.data?.ok ? (rankRes.data.data || []) : []
+    const seeds = seedRes?.data?.ok ? (seedRes.data.data || []) : []
+    // 商店当前可买（未锁、未售罄）的种子才是 bot 下一茬的候选
+    const buyable = seeds
+      .filter((s: any) => !s.locked && !s.soldOut)
+      .map((s: any) => Number(s.seedId))
+    rankingCache.value = { sort, at: Date.now(), rows, buyable }
+  }
+  catch {
+    // 保留旧缓存，不打断面板
+  }
+}
+
+const levelEta = computed(() => {
   const gain = status.value?.sessionExpGained || 0
   const uptime = status.value?.uptime || 0
   const current = status.value?.levelProgress?.current || 0
   const needed = status.value?.levelProgress?.needed || 0
-  const expNeeded = Math.max(0, needed - current)
-  if (!needed || expNeeded <= 0)
-    return ''
+  const summary = farmStore.summary || {}
+  const pendingCount = Number(summary.pendingLandCount) || 0
+  const emptyCount = Number(summary.empty) || 0
+  const strategy = settingStore.settings?.plantingStrategy || 'max_exp'
+  const sort = STRATEGY_SORT[strategy]
+  const cache = rankingCache.value
+  // 排行榜已按策略排序，取商店当前可买的第一条就是 bot 下一茬会种的
+  const buyable = new Set(cache.buyable)
+  const next = sort && cache.sort === sort
+    ? cache.rows.find((r: any) => buyable.has(Number(r.seedId)))
+    : null
+  const totalExp = Number(next?.expPerHour) > 0 && Number(next?.growTime) > 0
+    ? Math.round(Number(next.expPerHour) * Number(next.growTime) / 3600)
+    : 0
+  return estimateLevelEta({
+    expNeeded: Math.max(0, needed - current),
+    ratePerHour: uptime > 0 && gain > 0 ? gain / (uptime / 3600) : 0,
+    pendingExp: Number(summary.pendingExp) || 0,
+    pendingNextMatureInSec: Number(summary.pendingNextMatureInSec) || 0,
+    landCount: pendingCount + emptyCount,
+    nextSeedExp: totalExp,
+    nextSeedGrowSec: Number(next?.growTime) || 0,
+  })
+})
 
-  const ratePerHour = uptime > 0 && gain > 0 ? gain / (uptime / 3600) : 0
-  // 在途作物经验：已种未收的地块按配置经验累加。纯历史平均在集中成熟前后
-  // 偏差大（重启后速率归零、地里压着一批经验时尤其明显），这里把在途经验
-  // 按「最近一批成熟时刻 + 之后按历史速率」折算，有在途数据时优先用它。
-  const pendingExp = Number(farmStore.summary?.pendingExp) || 0
-  const pendingNextSec = Number(farmStore.summary?.pendingNextMatureInSec) || 0
-  if (pendingExp > 0) {
-    const minutesToNext = pendingNextSec / 60
-    if (pendingExp >= expNeeded)
-      return formatLevelEta(minutesToNext)
-    if (ratePerHour > 0)
-      return formatLevelEta(minutesToNext + (expNeeded - pendingExp) / (ratePerHour / 60))
-    // 有在途经验但还没攒出历史速率（刚重启）：只报在途能覆盖的部分
-    return `在途 ${pendingExp} 经验，约 ${Math.ceil(minutesToNext)} 分钟后到账`
+const timeToLevel = computed(() => {
+  const eta = levelEta.value
+  if (!eta.label)
+    return ''
+  if (eta.minutes === null) {
+    const pendingExp = Number(farmStore.summary?.pendingExp) || 0
+    const minutesToNext = (Number(farmStore.summary?.pendingNextMatureInSec) || 0) / 60
+    return pendingExp > 0 ? `在途 ${pendingExp} 经验，约 ${Math.ceil(minutesToNext)} 分钟后到账` : ''
   }
-
-  if (ratePerHour <= 0)
-    return ''
-  return formatLevelEta(expNeeded / (ratePerHour / 60))
+  return formatLevelEta(eta.minutes, '')
 })
 
-// 有在途作物经验时标注口径，避免和纯历史平均混为一谈
-const levelEtaLabel = computed(() => (Number(farmStore.summary?.pendingExp) || 0) > 0 ? '含在途估算' : '历史效率估算')
-const levelEtaTitle = computed(() => {
-  const pendingExp = Number(farmStore.summary?.pendingExp) || 0
-  const pendingCount = Number(farmStore.summary?.pendingLandCount) || 0
-  if (pendingExp > 0)
-    return `已计入 ${pendingCount} 块地在途作物的 ${pendingExp} 经验（按配置经验与剩余季次估算，实际收获可能因被偷或变异有偏差）`
-  return '按本次运行已获得经验的平均速度估算，未计入尚未收获作物的经验；集中成熟时可能有较大偏差。'
-})
+const levelEtaLabel = computed(() => levelEta.value.label)
+const levelEtaTitle = computed(() => levelEta.value.title)
 
 const fertilizerNormal = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 1011))
 const fertilizerOrganic = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 1012))
@@ -809,6 +845,10 @@ async function refresh(forceReloadLogs = false) {
       await farmStore.fetchLands(currentAccountId.value, 'consumer')
     }
     catch {}
+    // 下一茬预测用：按当前策略拉排行榜，5 分钟缓存
+    const sort = STRATEGY_SORT[settingStore.settings?.plantingStrategy || 'max_exp']
+    if (sort)
+      await loadRanking(sort)
   }
 }
 
