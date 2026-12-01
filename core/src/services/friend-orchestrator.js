@@ -340,13 +340,13 @@ const watchlistNames = new Map();
 let watchlistPollLoopArmed = false;
 const WATCHLIST_POLL_TICK_MS = 3_000;
 // 普通重点巡田只负责更新成熟墙钟/施肥基线，不关心对方日常收菜和重种。
-// 未知或无作物保持 5-8 分钟；已知进入 122 分钟观察范围收紧到 45-75 秒。
+// 未知或无作物保持 5 分钟；已知进入 122 分钟观察范围收紧到 45-75 秒。
 // 不再因施肥信号另起秒级追踪。
 // 2026-09-23 驻留推送通道实测存活（150-250ms 级到达）：在线/施肥发现交给
 // LandsNotify 推送（lands_push 证据自动收紧到 45-75s），常态巡田只负责
-// 成熟墙钟刷新与驻留状态续期，降回 10-15 分钟。
-const WATCHLIST_POLL_IDLE_MIN_MS = 10 * 60_000;
-const WATCHLIST_POLL_IDLE_MAX_MS = 15 * 60_000;
+// 成熟墙钟刷新与驻留状态续期，降回 5 分钟。
+const WATCHLIST_POLL_IDLE_MIN_MS = 5 * 60_000;
+const WATCHLIST_POLL_IDLE_MAX_MS = 5 * 60_000;
 // 好友在线快档（at_home 命中）：1 秒内感知农场变化
 const WATCHLIST_POLL_ONLINE_MIN_MS = 700;
 const WATCHLIST_POLL_ONLINE_MAX_MS = 1_000;
