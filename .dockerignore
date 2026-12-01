@@ -1,4 +1,5 @@
 node_modules
+**/node_modules
 dist
 .git
 .gitignore
@@ -19,6 +20,7 @@ core/data/*.json
 !core/data/.gitkeep
 web/dist
 web/node_modules
+**/node_modules
 coverage
 .nyc_output
 *.tsbuildinfo
