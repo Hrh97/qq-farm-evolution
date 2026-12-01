@@ -145,6 +145,17 @@ function log(arg1, arg2, arg3 = null) {
     }
 }
 
+function logDebug(arg1, arg2, arg3 = null) {
+    const { tag, msg, meta } = normalizeLogArgs(arg1, arg2, arg3);
+    const safeMeta = normalizeMeta(meta);
+    if (!safeMeta.module) safeMeta.module = inferModuleFromTag(tag);
+    const displayTag = resolveModuleTag(safeMeta.module);
+    coreLogger.debug(msg, { tag: displayTag, ...safeMeta });
+    if (logHook) {
+        try { logHook(displayTag, msg, false, safeMeta); } catch {}
+    }
+}
+
 function logWarn(arg1, arg2, arg3 = null) {
     const { tag, msg, meta } = normalizeLogArgs(arg1, arg2, arg3);
     const safeMeta = normalizeMeta(meta);
@@ -175,5 +186,5 @@ module.exports = {
     toLong, toNum, now,
     setLogHook,
     getServerTimeSec, getServerTimeMs, syncServerTime, toTimeSec, getServerClockSnapshot, restoreServerClockSnapshot,
-    log, logWarn, sleep, randomDelay,
+    log, logDebug, logWarn, sleep, randomDelay,
 };

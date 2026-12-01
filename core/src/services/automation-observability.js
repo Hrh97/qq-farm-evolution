@@ -151,7 +151,9 @@ function logAutomationQuery(category, message) {
   if (queryTimes.has(key) && now - queryTimes.get(key) < 60_000) return false;
   queryTimes.set(key, now);
   try {
-    require('../utils/utils').log(CATEGORIES[category].label, message, {
+    // 纯查询流水（「正在查询…」）降到 debug：默认 info 级别不落盘，需要排查时设 LOG_LEVEL=debug 即恢复。
+    // 动作结果日志走 observeAutomationLog 的 info 路径，不受影响。
+    require('../utils/utils').logDebug(CATEGORIES[category].label, message, {
       module: CATEGORIES[category].module, event: 'automation_query', result: 'read',
       automationCategory: category, logKind: 'query',
     });

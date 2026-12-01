@@ -97,9 +97,10 @@ test('真实Worker日志hook：查询仅运行日志、成功动作双出口；�
 
 test('查询限频独立按消息：开始/结束交替不绕过去重，动作及告警不受限频影响', () => {
   const utils = require('../src/utils/utils');
-  const original = utils.log;
+  // 查询流水已降到 debug 级别，断言打在 logDebug 上
+  const original = utils.logDebug;
   const logs = [];
-  utils.log = (...args) => logs.push(args);
+  utils.logDebug = (...args) => logs.push(args);
   try {
     assert.equal(observe.logAutomationQuery('task', 'fixture query begin'), true);
     assert.equal(observe.logAutomationQuery('task', 'fixture query end'), true);
@@ -111,7 +112,7 @@ test('查询限频独立按消息：开始/结束交替不绕过去重，动作�
     for (let index = 0; index < 2; index++) observe.observeAutomationLog('query-account', '任务', '同一任务的两次确认动作', false,
       { module: 'task', event: '领取任务', result: 'ok' }, (...args) => actions.push(args));
     assert.equal(actions.length, 2, '日志限频不得吞真实动作');
-  } finally { utils.log = original; }
+  } finally { utils.logDebug = original; }
 });
 
 test('配置状态日志不泄露值、不进入今日动作；不变配置不重复提示', () => {
