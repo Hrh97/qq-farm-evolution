@@ -93,12 +93,18 @@ function createAutoCodeRefreshService(deps) {
   const codeRefreshes = new Map();
   const MAX_DAILY_RECOVERIES = 5;
   const MAX_CONSECUTIVE_FAILURES = 3;
+  // 两次恢复尝试间隔超过此窗口即视为新一轮独立掉线，熔断计数归零。
+  // 服务端偶发踢号（实测间隔 20~40 分钟）每次都能成功恢复，不该把额度耗光后
+  // 永久熔断躺平到换日；而崩溃循环（1 分钟级反复失败）间隔远小于窗口，仍会熔断。
+  const RECOVERY_RESET_WINDOW_MS = 10 * 60_000;
 
   function getRecoveryState(accountId) {
     const date = new Date().toISOString().slice(0, 10);
+    const now = Date.now();
     const current = recoveryState.get(String(accountId));
-    if (!current || current.date !== date) {
-      const fresh = { date, attempts: 0, failures: 0 };
+    if (!current || current.date !== date
+      || (current.lastAttemptAt && now - current.lastAttemptAt > RECOVERY_RESET_WINDOW_MS)) {
+      const fresh = { date, attempts: 0, failures: 0, lastAttemptAt: now };
       recoveryState.set(String(accountId), fresh);
       return fresh;
     }
@@ -304,7 +310,10 @@ function createAutoCodeRefreshService(deps) {
         account.id, account.name, { reason, ...recovery });
       return false;
     }
-    if (recovery) recovery.attempts += 1;
+    if (recovery) {
+      recovery.attempts += 1;
+      recovery.lastAttemptAt = Date.now();
+    }
 
     const wxConfig = getWxConfig();
     if (wxConfig.enabled === false && !account.loginBuffer) {

@@ -140,6 +140,25 @@ test('真实调度器：每日 5 次上限对包装后的 reason 同样生效', 
   assert.equal(svc.scheduleRelogin(id, reason), false, '触顶后显式排程也被拒');
 });
 
+test('间隔超过窗口的恢复不累积熔断（服务端偶发踢号场景）', async (t) => {
+  // 2026-12-01 实机：服务端每隔 20~40 分钟用 400 踢号，每次都能自动刷新成功，
+  // 但旧逻辑只清 failures 不清 attempts，第 5 次后永久熔断、躺平到换日。
+  // 每次间隔都超过 10 分钟重置窗口，属于独立掉线事件，不该触发熔断。
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const id = 'sched-window';
+  const { counters, svc } = schedulerFixture(t, {
+    id,
+    codeResult: () => ({ Success: true, Data: { code: 'fixture-code' } }),
+  });
+  const reason = 'ws_400';
+  for (let i = 0; i < 8; i++) {
+    assert.equal(await svc.refreshAccountCode(id, reason), true, `第 ${i + 1} 次恢复应成功`);
+    t.mock.timers.tick(20 * 60_000); // 间隔 20 分钟 > 10 分钟重置窗口
+  }
+  assert.equal(counters.restarts, 8, '8 次独立掉线都应恢复');
+  assert.equal(counters.blocked.length, 0, '间隔超过窗口的成功恢复不该触发熔断');
+});
+
 // ── 2. Worker 连接态收口时间门（真实 reminder 服务 + 真实注册表文件） ──
 
 function reminderFixture(t, { retrySaved } = {}) {
