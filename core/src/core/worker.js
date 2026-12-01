@@ -273,6 +273,7 @@ let nextFarmRunAt = 0;
 let lastStatusHash = '';
 let lastStatusSentAt = 0;
 let onSellGain = null;
+let onBulletinListChanged = null;
 let onFarmHarvested = null;
 let onOwnMaturityChanged = null;
 let onDogSkillGiftPending = null;
@@ -1348,6 +1349,10 @@ async function stopBot() {
         networkEvents.off('sell', onSellGain);
         onSellGain = null;
     }
+    if (onBulletinListChanged) {
+        networkEvents.off('bulletinListChanged', onBulletinListChanged);
+        onBulletinListChanged = null;
+    }
     if (onFarmHarvested) {
         networkEvents.off('farmHarvested', onFarmHarvested);
         onFarmHarvested = null;
@@ -2295,6 +2300,13 @@ function bindWorkerReadyEvents() {
         require('../services/dog-skill-gifts').checkAndClaimDogSkillGifts(pendingCount, { automatic: true }).catch(() => null);
     };
     networkEvents.on('dogSkillGiftPending', onDogSkillGiftPending);
+
+    // 官方公告变更推送：失效公告内存缓存，下次面板读取时重新拉取
+    if (onBulletinListChanged) networkEvents.off('bulletinListChanged', onBulletinListChanged);
+    onBulletinListChanged = () => {
+        try { require('../services/official-announcements').invalidateAnnouncementCache(); } catch { /* 公告模块加载失败不影响主流程 */ }
+    };
+    networkEvents.on('bulletinListChanged', onBulletinListChanged);
 
 }
 

@@ -181,7 +181,18 @@ async function getOfficialAnnouncements() {
     return operation.promise;
 }
 
-module.exports = { getOfficialAnnouncements };
+// 服务端推送 BulletinListChangedNTF 时由 worker 调用：丢弃当前缓存，
+// 下次面板读取公告会重新拉取。只清内存缓存，不主动发请求（避免推送风暴放大成 RPC）。
+function invalidateAnnouncementCache() {
+    cached = null;
+    cachedOwner = '';
+    cachedScope = null;
+    cachedUntil = 0;
+    failedUntil = 0;
+    failedScope = null;
+}
+
+module.exports = { getOfficialAnnouncements, invalidateAnnouncementCache };
 
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {

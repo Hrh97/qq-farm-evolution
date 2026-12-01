@@ -758,6 +758,13 @@ function handleNotify(msg) {
             return;
         }
 
+        // 公告列表变更：服务端在官方公告更新时推送。只发事件让公告服务失效内存缓存，
+        // 不主动发 RPC（避免推送风暴放大）；下次面板读取公告时自然重拉。
+        if (type.includes('BulletinListChangedNTF')) {
+            networkEvents.emit('bulletinListChanged', { type });
+            return;
+        }
+
         // 未识别推送绝不触发新接口或重试，只留一条有界证据给下一轮安全巡检。
         const safeType = String(type || '(empty)')
             .replace(/[^\w.$/-]/g, '?')

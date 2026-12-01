@@ -765,19 +765,42 @@ function createWorkerManager(deps) {
             const message = msg.message || '';
             wrk.wsError = { code, message, at: Date.now() };
 
-            // Code 400 = 登录失效
+            // Code 400 = 登录失效。worker 收到 400 后直接退进程，不走重连失败路径。
+            // 刷新 Code 成功就自动恢复，不打扰用户；只有刷新失败、真救不回来时才发
+            // 下线通知 + 排自动重登（2026-12-01 实机：一天 17 次 400 全是刷新成功自愈，
+            // 早期无条件通知会变成一天 17 条骚扰）。
             if (code === 400) {
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,
                     accountId, wrk.name);
                 if (typeof refreshAccountCode === 'function' && !credentialRefreshes.has(accountId)) {
                     const task = Promise.resolve(refreshAccountCode(accountId, 'ws_400'))
                         .then(ok => {
-                            if (!ok && typeof scheduleAutoRelogin === 'function') {
-                                scheduleAutoRelogin(accountId, 'ws_400_refresh_failed');
+                            if (!ok) {
+                                triggerOfflineReminder({
+                                    accountId,
+                                    accountName: wrk.name,
+                                    reason: 'ws_error:400',
+                                    offlineMs: 0,
+                                    thresholdMs: 0,
+                                });
+                                if (typeof scheduleAutoRelogin === 'function') {
+                                    scheduleAutoRelogin(accountId, 'ws_400_refresh_failed');
+                                }
                             }
                         })
                         .finally(() => credentialRefreshes.delete(accountId));
                     credentialRefreshes.set(accountId, task);
+                } else if (typeof refreshAccountCode !== 'function') {
+                    // 完全没有刷新能力时 400 就是致命掉线，立即通知。
+                    // 注意：credentialRefreshes.has(accountId) 为真表示已有刷新在途，
+                    // 那种情况交给在途任务的 then(ok) 判断，不能在这里误报。
+                    triggerOfflineReminder({
+                        accountId,
+                        accountName: wrk.name,
+                        reason: 'ws_error:400',
+                        offlineMs: 0,
+                        thresholdMs: 0,
+                    });
                 }
             }
         } else if (msg.type === 'watchdog_pong') {

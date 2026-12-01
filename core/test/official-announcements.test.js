@@ -182,3 +182,18 @@ test('actual Worker API switch executes reader and returns success or error thro
     assert.match(responses[2].error, /账号未就绪/);
     assert.equal(h.calls.length, 3);
 });
+
+test('bulletin list change invalidates cache so the next panel read refetches', async t => {
+    const h = harness(t);
+    await h.getOfficialAnnouncements();
+    const before = h.calls.length;
+    assert.ok(before > 0);
+    assert.equal((await h.getOfficialAnnouncements()).upstreamCached, true);
+    assert.equal(h.calls.length, before, 'cache hit must not send upstream calls');
+    // 服务端推送 BulletinListChangedNTF → worker 调 invalidateAnnouncementCache
+    assert.equal(typeof h.invalidateAnnouncementCache, 'function');
+    h.invalidateAnnouncementCache();
+    const fresh = await h.getOfficialAnnouncements();
+    assert.notEqual(fresh.upstreamCached, true, 'after invalidation the read must hit upstream');
+    assert.ok(h.calls.length > before, 'invalidation must trigger a fresh GetBulletinList');
+});

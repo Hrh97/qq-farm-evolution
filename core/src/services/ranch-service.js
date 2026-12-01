@@ -139,8 +139,10 @@ function logAutomationResult(context, operation, fallback = 'error') {
   if (costs.length) details.push(`消耗 ${format(costs)}`);
   if (rewards.length) details.push(`获得 ${format(rewards)}`);
   if (operation?.reconciliation) details.push(operation.message);
+  // 请求没发出时附上原因（预算不足/农场优先/队列满），否则日志只剩「请求未发出」无从排查
+  if (!operation && context.reason) details.push(context.reason);
   automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome]}${details.length ? ` · ${details.join(' · ')}` : ''}`,
-    { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards },
+    { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards, ...(context.reason ? { reason: context.reason } : {}) },
     outcome !== 'confirmed');
 }
 
@@ -1220,6 +1222,9 @@ function createRanchService({ network, file, now = Date.now, quoteNow = now, can
         if (last && last.id === quoteId) recorded = visibleOperation(last);
       } catch { /* Use the preflight disposition if the ledger cannot be read. */ }
       const notSent = AUTOMATION_NOT_SENT.has(failure.code) || failure.isGovernedRejection === true || failure.isLocalRequestRejection === true;
+      // 把拒绝原因码带进日志：之前只写「请求未发出」，看不出是预算不足、农场优先还是队列满。
+      // 只记自有错误码（RANCH_BUDGET_BUSY 等），绝不记上游 message（可能含内部细节）。
+      if (failure && failure.code) context.reason = String(failure.code).slice(0, 80);
       logAutomationResult(context, recorded, notSent ? 'not_sent' : 'error');
       throw failure;
     }
