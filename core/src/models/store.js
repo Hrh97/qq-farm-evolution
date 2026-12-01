@@ -287,6 +287,7 @@ const DEFAULT_AUTOMATION = {
     mystery_shop_allow_coupon: false,
     mystery_shop_allow_gold_bean: false,
     sell: false,
+    sell_fruit_scope: 'normal',
     fertilizer: 'smart_normal',
     fertilizer_multi_season: true,
     fertilizer_land_types: [...DEFAULT_FERTILIZER_LAND_TYPES],
@@ -611,12 +612,20 @@ function cloneWatchlistResetMeta(meta) {
 
 // ==================== 配置克隆/合并 ====================
 
+function normalizeSellFruitScope(value) {
+    return value === 'golden' || value === 'both' ? value : 'normal';
+}
+
 function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
     const srcAuto = config && config.automation && typeof config.automation === 'object'
         ? config.automation : {};
     const auto = { ...DEFAULT_ACCOUNT_CONFIG.automation };
 
     for (const key of Object.keys(auto)) {
+        if (key === 'sell_fruit_scope') {
+            auto[key] = normalizeSellFruitScope(srcAuto[key]);
+            continue;
+        }
         if (key === 'fertilizer_land_types') {
             auto[key] = normalizeFertilizerLandTypes(srcAuto[key], DEFAULT_FERTILIZER_LAND_TYPES);
             continue;
@@ -762,6 +771,8 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
                 cfg.automation[key] = milkTeaPolicy.normalizeHirePolicy(value, cfg.automation[key]);
             } else if (key === 'milk_tea_work_interaction_type') {
                 cfg.automation[key] = milkTeaPolicy.normalizeWorkInteractionType(value, cfg.automation[key]);
+            } else if (key === 'sell_fruit_scope') {
+                cfg.automation[key] = normalizeSellFruitScope(value);
             } else if (key === 'fertilizer') {
                 const allowed = ['both', 'normal', 'organic', 'smart', 'smart_only', 'smart_normal', 'final_normal', 'final_organic', 'none'];
                 cfg.automation[key] = allowed.includes(value) ? value : cfg.automation[key];
@@ -1279,6 +1290,10 @@ loadGlobalConfig();
 
 // ==================== 便捷访问器 ====================
 
+function getSellFruitScope(accountId) {
+    return normalizeSellFruitScope(getAccountConfigSnapshot(accountId).automation.sell_fruit_scope);
+}
+
 function getAutomation(accountId) {
     const auto = { ...getAccountConfigSnapshot(accountId).automation };
     auto.fertilizer_land_types = normalizeFertilizerLandTypes(auto.fertilizer_land_types);
@@ -1343,6 +1358,8 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
                 cfg.automation[key] = milkTeaPolicy.normalizeHirePolicy(value, cfg.automation[key]);
             } else if (key === 'milk_tea_work_interaction_type') {
                 cfg.automation[key] = milkTeaPolicy.normalizeWorkInteractionType(value, cfg.automation[key]);
+            } else if (key === 'sell_fruit_scope') {
+                cfg.automation[key] = normalizeSellFruitScope(value);
             } else if (key === 'fertilizer') {
                 const allowed = ['both', 'normal', 'organic', 'smart', 'smart_only', 'smart_normal', 'final_normal', 'final_organic', 'none'];
                 cfg.automation[key] = allowed.includes(value) ? value : cfg.automation[key];
@@ -1463,6 +1480,17 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
 }
 
 function setAutomation(key, value, accountId) {
+    // Publish the sale switch and scope together so no worker sees a newly
+    // enabled switch paired with the previously saved sale scope.
+    if (key === 'sell_fruit_control' || key === 'sell_fruit_scope') {
+        const automation = key === 'sell_fruit_scope' ? { sell_fruit_scope: value }
+            : { sell: value?.sell === true, sell_fruit_scope: value?.sell_fruit_scope };
+        const previous = getAccountConfigSnapshot(accountId);
+        const result = applyConfigSnapshot({ automation }, { accountId, persist: false });
+        try { saveGlobalConfig({ throwOnError: true }); }
+        catch (error) { setAccountConfigSnapshot(accountId, previous, false); throw error; }
+        return result;
+    }
     // The legacy management route publishes one key at a time. Keep the milk
     // policy and its enable switches in one committed authorization snapshot.
     if (key === 'milk_tea_control') {
@@ -2036,7 +2064,9 @@ function applyUserDefaultAccountPlan(username, accountId) {
     const currentConfig = getAccountConfigSnapshot(accountId);
     const kickoutRelogin = plan.config.kickoutRelogin ?? currentConfig.kickoutRelogin;
     // 默认方案只替换策略设置，保留账号独有的好友名单等数据。
-    setAccountConfigSnapshot(accountId, { ...currentConfig, ...plan.config, kickoutRelogin });
+    setAccountConfigSnapshot(accountId, { ...currentConfig, ...plan.config, kickoutRelogin }, false);
+    try { saveGlobalConfig({ throwOnError: true }); }
+    catch (error) { setAccountConfigSnapshot(accountId, currentConfig, false); throw error; }
     return getConfigSnapshot(accountId);
 }
 
@@ -2383,6 +2413,7 @@ module.exports = {
     getFriendQuietHours,
     getKickoutRelogin,
     getPauseRemainMs,
+    getSellFruitScope,
     getWirePauseRemainMs,
     getKnownFriendGids,
     setKnownFriendGids,
