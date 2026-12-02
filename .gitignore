@@ -25,6 +25,14 @@ temp/
 *.log
 /.pnpm-store/
 
+# Windows 保留设备名（CON/NUL/AUX 等），某些 shell 重定向会生成假文件
+/CON
+/NUL
+/AUX
+/PRN
+/COM[1-9]
+/LPT[1-9]
+
 # Local agent credentials, session exports and private configuration
 .codex/
 .claude/
