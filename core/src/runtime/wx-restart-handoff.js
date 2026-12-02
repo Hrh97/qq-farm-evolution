@@ -105,7 +105,12 @@ function consumeWxRestartHandoff({ file, directory, targetCommit, actualCommit, 
     if (fs.realpathSync(base) !== base || path.dirname(path.resolve(file)) !== base
       || path.basename(file) !== `${nonce}.json`) return result;
     const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0 || stat.size > 1024 * 1024) return result;
+    // POSIX 私有权限位在无 getuid 的平台（Windows）上是虚假值：Node 一律报
+    // mode & 0o077 !== 0，会把所有合法 handoff 拒绝。这类平台的文件隔离依赖
+    // 数据目录 ACL 与写侧的独占创建标志（flag: 'wx'），跳过 mode 位校验。
+    if (!stat.isFile() || stat.isSymbolicLink()
+      || (typeof process.getuid === 'function' && (stat.mode & 0o077) !== 0)
+      || stat.size > 1024 * 1024) return result;
     claimed = `${file}.consuming`;
     fs.renameSync(file, claimed);
     const value = JSON.parse(fs.readFileSync(claimed, 'utf8'));
