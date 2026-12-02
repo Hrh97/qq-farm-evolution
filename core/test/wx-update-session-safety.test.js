@@ -242,3 +242,27 @@ test('fresh Code is privately handed off once and rejected after binding changes
     assert.equal(fs.existsSync(file), false);
   }
 });
+
+test('private file mode check is skipped on platforms without getuid (Windows)', async () => {
+  const f = restartFixture();
+  const prepared = await f.coordinator.prepareWxRestart(f.request);
+  const file = path.resolve(temporary, `${f.request.nonce}.json`);
+  // 宽松权限文件：POSIX 上应被拒，无 getuid 平台（Windows）应正常消费。
+  fs.writeFileSync(file, JSON.stringify(prepared.handoff), { mode: 0o644 });
+  try { fs.chmodSync(file, 0o644); } catch {}
+  const realGetuid = process.getuid;
+  try {
+    if (typeof realGetuid === 'function') {
+      // POSIX 安全边界仍在：宽松权限不得放行，文件保持原样。
+      assert.equal(f.consume(file).size, 0);
+      assert.equal(fs.existsSync(file), true);
+    }
+    // 模拟 Windows：Node 报 mode & 0o077 = 0o66 是虚假值，不得据此拒绝。
+    Object.defineProperty(process, 'getuid', { value: undefined, configurable: true });
+    const codes = f.consume(file);
+    assert.equal(codes.get('fixture-wx')?.code, 'fresh-code');
+  } finally {
+    if (realGetuid === undefined) delete process.getuid;
+    else Object.defineProperty(process, 'getuid', { value: realGetuid, configurable: true });
+  }
+});
