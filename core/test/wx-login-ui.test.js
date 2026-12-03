@@ -311,8 +311,11 @@ function dashboardHarness() {
         '@/components/SessionRuntimeStatus.vue': stub,
         '@/stores/account': { useAccountStore },
         '@/stores/bag': { useBagStore },
+        '@/stores/farm': { useFarmStore: () => ({ summary: {}, fetchLands: async () => {} }) },
+        '@/stores/setting': { useSettingStore: () => ({ settings: {} }) },
         '@/stores/status': { useStatusStore },
         '@/stores/toast': { useToastStore },
+        '@/utils/level-eta': { estimateLevelEta: () => ({ minutes: null, label: '', title: '', cycles: 0 }), formatLevelEta: (minutes, fallback) => fallback },
         '@/utils/number-format': { formatCouponAmount: v => v, formatGoldAmount: v => v, formatGoldBeanAmount: v => v },
         '@/utils/automation-observability': evaluate(fs.readFileSync(path.join(root, 'web/src/utils/automation-observability.ts'), 'utf8'), {}),
     }, { localStorage: storage, window: { setInterval: () => 0, clearInterval: () => {} } }).default;
