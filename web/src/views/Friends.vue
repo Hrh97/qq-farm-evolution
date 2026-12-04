@@ -201,6 +201,107 @@ const archivedOnlineHistoryItems = computed(() =>
     .filter((item: any) => item.sessions.length > 0 || item.totalMs > 0),
 )
 
+// ---- 在线记录日历（按自然月聚合上线/下线段）----
+// 每个好友（gid）独立的查看月份与选中日，互不影响。
+const onlineCalendarMonths = ref<Record<number, { y: number, m: number }>>({})
+const onlineCalendarSelected = ref<Record<number, { y: number, m: number, d: number } | null>>({})
+
+function calendarMonth(gid: number) {
+  return onlineCalendarMonths.value[gid]
+    || { y: new Date().getFullYear(), m: new Date().getMonth() }
+}
+
+function shiftCalendarMonth(gid: number, delta: number) {
+  const cur = calendarMonth(gid)
+  const d = new Date(cur.y, cur.m + delta, 1)
+  onlineCalendarMonths.value = {
+    ...onlineCalendarMonths.value,
+    [gid]: { y: d.getFullYear(), m: d.getMonth() },
+  }
+}
+
+function selectCalendarDay(gid: number, y: number, m: number, d: number) {
+  const cur = onlineCalendarSelected.value[gid]
+  onlineCalendarSelected.value = {
+    ...onlineCalendarSelected.value,
+    [gid]: cur && cur.y === y && cur.m === m && cur.d === d ? null : { y, m, d },
+  }
+}
+
+// 会话段按 onAt 所在自然日归属（跨天段归上线那天）
+function calendarDaySessions(sessions: any[], y: number, m: number, d: number) {
+  return (sessions || []).filter((s: any) => {
+    const onAt = Number(s?.onAt)
+    if (!Number.isFinite(onAt) || onAt <= 0) return false
+    const dt = new Date(onAt)
+    return dt.getFullYear() === y && dt.getMonth() === m && dt.getDate() === d
+  })
+}
+
+// 构建月历：前置补位（上月尾）+ 当月 1..N + 尾部补位，凑成 7 列整行
+function buildOnlineCalendar(sessions: any[], month: { y: number, m: number }) {
+  const { y, m } = month
+  const daysInMonth = new Date(y, m + 1, 0).getDate()
+  const lead = new Date(y, m, 1).getDay() // 0=周日
+  const cells: Array<{
+    day?: number
+    blank?: boolean
+    isToday?: boolean
+    sessions?: any[]
+    count?: number
+    totalMs?: number
+    hasFallback?: boolean
+  }> = []
+  for (let i = 0; i < lead; i++) cells.push({ blank: true })
+  const today = new Date()
+  for (let d = 1; d <= daysInMonth; d++) {
+    const daySessions = calendarDaySessions(sessions, y, m, d)
+    const totalMs = daySessions.reduce(
+      (sum: number, s: any) =>
+        sum + (Number(s.durationMs) || (Number(s.offAt) ? Number(s.offAt) - Number(s.onAt) : 0)),
+      0,
+    )
+    cells.push({
+      day: d,
+      isToday: today.getFullYear() === y && today.getMonth() === m && today.getDate() === d,
+      sessions: daySessions,
+      count: daySessions.length,
+      totalMs,
+      hasFallback: daySessions.some((s: any) => s?.source === 'server_fallback'),
+    })
+  }
+  while (cells.length % 7 !== 0) cells.push({ blank: true })
+  return { cells }
+}
+
+// 选中日的会话段详情（点日历某天后展示）
+function selectedDaySessions(gid: number, sessions: any[]) {
+  const sel = onlineCalendarSelected.value[gid]
+  return sel ? calendarDaySessions(sessions, sel.y, sel.m, sel.d) : []
+}
+
+// 当月汇总：段数与总时长（供月份导航右侧展示）
+function calendarMonthSummary(sessions: any[], month: { y: number, m: number }) {
+  const cells = buildOnlineCalendar(sessions, month).cells
+  let count = 0
+  let totalMs = 0
+  for (const cell of cells) {
+    if (cell.blank) continue
+    count += cell.count || 0
+    totalMs += cell.totalMs || 0
+  }
+  return { count, totalMs }
+}
+
+// 回到本月（月份导航的「本月」按钮）
+function resetCalendarMonth(gid: number) {
+  const now = new Date()
+  onlineCalendarMonths.value = {
+    ...onlineCalendarMonths.value,
+    [gid]: { y: now.getFullYear(), m: now.getMonth() },
+  }
+}
+
 // 意图通知三态：已生效（Worker 已消费）/ 待应用（账号真实运行中）/
 // 待运行（账号停止，启动后自动应用）。文案以账号实际运行状态为准；
 // notifyAttempted 只表示"尝试过通知"这一事实，不代理运行态，也不代表
@@ -1090,18 +1191,86 @@ async function handleBatchAddKnownFriendGids() {
                   其中 {{ item.fallbackCount }} 段为服务端推算（bot 未在场时错过，已逐段留存）
                 </div>
                 <div v-if="item.sessions.length === 0" class="text-xs text-gray-400">暂无在线记录（检测到上线/下线边沿后自动记录）</div>
-                <div v-else class="space-y-1">
-                  <div
-                    v-for="(s, idx) in item.sessions"
-                    :key="idx"
-                    class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
-                  >
-                    <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
-                    <span>{{ formatOnlineTime(s.onAt) }}</span>
-                    <span class="text-gray-400">→</span>
-                    <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>
-                    <span class="rounded bg-gray-200 px-1.5 py-0.5 dark:bg-gray-600">在线 {{ formatOnlineDuration(s.durationMs || s.offAt - s.onAt || 0) }}</span>
-                    <span v-if="s.source === 'server_fallback'" class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">推算</span>
+                <div v-else>
+                  <!-- 月份导航 -->
+                  <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-1">
+                      <button
+                        class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                        title="上一月"
+                        @click="shiftCalendarMonth(item.gid, -1)"
+                      >‹</button>
+                      <span class="min-w-[7rem] text-center text-xs font-medium text-gray-700 dark:text-gray-200">
+                        {{ calendarMonth(item.gid).y }}年{{ calendarMonth(item.gid).m + 1 }}月
+                      </span>
+                      <button
+                        class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                        title="下一月"
+                        @click="shiftCalendarMonth(item.gid, 1)"
+                      >›</button>
+                      <button
+                        class="ml-1 rounded bg-blue-100 px-2 py-0.5 text-xs text-blue-700 transition hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
+                        @click="resetCalendarMonth(item.gid)"
+                      >本月</button>
+                    </div>
+                    <span class="text-xs text-gray-400">
+                      当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary(item.sessions, calendarMonth(item.gid)).count }}</b> 段 ·
+                      <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary(item.sessions, calendarMonth(item.gid)).totalMs) }}</b>
+                    </span>
+                  </div>
+                  <!-- 周历网格 -->
+                  <div class="grid grid-cols-7 gap-1 text-center text-xs">
+                    <div v-for="w in ['日', '一', '二', '三', '四', '五', '六']" :key="w" class="py-1 text-gray-400">{{ w }}</div>
+                    <template v-for="(cell, ci) in buildOnlineCalendar(item.sessions, calendarMonth(item.gid)).cells" :key="ci">
+                      <div v-if="cell.blank" class="min-h-[3.2rem] rounded-md bg-gray-50/60 dark:bg-gray-800/40"></div>
+                      <button
+                        v-else
+                        class="group flex min-h-[3.2rem] flex-col items-center justify-center rounded-md border transition"
+                        :class="[
+                          cell.isToday ? 'border-blue-400 ring-1 ring-blue-400/60' : 'border-gray-200 dark:border-gray-700',
+                          cell.count > 0
+                            ? (cell.hasFallback ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50' : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50')
+                            : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-800/50 dark:hover:bg-gray-700/60',
+                        ]"
+                        :title="cell.count > 0 ? `${cell.day}日上线 ${cell.count} 次` : `${cell.day}日`"
+                        @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, cell.day)"
+                      >
+                        <span class="font-medium text-gray-700 dark:text-gray-200">{{ cell.day }}</span>
+                        <span v-if="cell.count > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
+                          <span
+                            v-for="(s, si) in cell.sessions.slice(0, 4)"
+                            :key="si"
+                            class="inline-block h-1.5 w-1.5 rounded-full"
+                            :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'"
+                          />
+                          <span v-if="cell.count > 4" class="text-[10px] text-gray-400">+{{ cell.count - 4 }}</span>
+                        </span>
+                      </button>
+                    </template>
+                  </div>
+                  <!-- 选中日的会话段详情 -->
+                  <div v-if="onlineCalendarSelected[item.gid]" class="mt-2 rounded-md bg-gray-50 p-2 dark:bg-gray-700/50">
+                    <div class="mb-1 flex items-center justify-between gap-2">
+                      <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
+                        {{ onlineCalendarSelected[item.gid].y }}-{{ onlineCalendarSelected[item.gid].m + 1 }}-{{ onlineCalendarSelected[item.gid].d }} 上线记录
+                      </span>
+                      <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, item.sessions).length }} 段</span>
+                    </div>
+                    <div v-if="selectedDaySessions(item.gid, item.sessions).length === 0" class="text-xs text-gray-400">该日无记录</div>
+                    <div v-else class="space-y-1">
+                      <div
+                        v-for="(s, idx) in selectedDaySessions(item.gid, item.sessions)"
+                        :key="idx"
+                        class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
+                      >
+                        <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
+                        <span>{{ formatOnlineTime(s.onAt) }}</span>
+                        <span class="text-gray-400">→</span>
+                        <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>
+                        <span class="rounded bg-gray-200 px-1.5 py-0.5 dark:bg-gray-600">在线 {{ formatOnlineDuration(s.durationMs || s.offAt - s.onAt || 0) }}</span>
+                        <span v-if="s.source === 'server_fallback'" class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">推算</span>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1144,18 +1313,84 @@ async function handleBatchAddKnownFriendGids() {
                 </div>
                 <span class="text-xs text-gray-400">累计 {{ formatOnlineDuration(item.totalMs) }}</span>
               </div>
-              <div v-if="item.sessions.length > 0" class="mt-2 space-y-1">
-                <div
-                  v-for="(s, idx) in item.sessions"
-                  :key="idx"
-                  class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
-                >
-                  <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
-                  <span>{{ formatOnlineTime(s.onAt) }}</span>
-                  <span class="text-gray-400">→</span>
-                  <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>
-                  <span class="rounded bg-gray-200 px-1.5 py-0.5 dark:bg-gray-600">在线 {{ formatOnlineDuration(s.durationMs || s.offAt - s.onAt || 0) }}</span>
-                  <span v-if="s.source === 'server_fallback'" class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">推算</span>
+              <!-- 在线记录日历（与重点监控主区一致） -->
+              <div v-if="item.sessions.length > 0" class="mt-2">
+                <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-1">
+                    <button
+                      class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                      title="上一月"
+                      @click="shiftCalendarMonth(item.gid, -1)"
+                    >‹</button>
+                    <span class="min-w-[7rem] text-center text-xs font-medium text-gray-700 dark:text-gray-200">
+                      {{ calendarMonth(item.gid).y }}年{{ calendarMonth(item.gid).m + 1 }}月
+                    </span>
+                    <button
+                      class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600 transition hover:bg-gray-200 dark:bg-gray-700 dark:text-gray-300 dark:hover:bg-gray-600"
+                      title="下一月"
+                      @click="shiftCalendarMonth(item.gid, 1)"
+                    >›</button>
+                    <button
+                      class="ml-1 rounded bg-blue-100 px-2 py-0.5 text-xs text-blue-700 transition hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50"
+                      @click="resetCalendarMonth(item.gid)"
+                    >本月</button>
+                  </div>
+                  <span class="text-xs text-gray-400">
+                    当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary(item.sessions, calendarMonth(item.gid)).count }}</b> 段 ·
+                    <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary(item.sessions, calendarMonth(item.gid)).totalMs) }}</b>
+                  </span>
+                </div>
+                <div class="grid grid-cols-7 gap-1 text-center text-xs">
+                  <div v-for="w in ['日', '一', '二', '三', '四', '五', '六']" :key="w" class="py-1 text-gray-400">{{ w }}</div>
+                  <template v-for="(cell, ci) in buildOnlineCalendar(item.sessions, calendarMonth(item.gid)).cells" :key="ci">
+                    <div v-if="cell.blank" class="min-h-[3.2rem] rounded-md bg-gray-50/60 dark:bg-gray-800/40"></div>
+                    <button
+                      v-else
+                      class="group flex min-h-[3.2rem] flex-col items-center justify-center rounded-md border transition"
+                      :class="[
+                        cell.isToday ? 'border-blue-400 ring-1 ring-blue-400/60' : 'border-gray-200 dark:border-gray-700',
+                        cell.count > 0
+                          ? (cell.hasFallback ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50' : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50')
+                          : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-800/50 dark:hover:bg-gray-700/60',
+                      ]"
+                      :title="cell.count > 0 ? `${cell.day}日上线 ${cell.count} 次` : `${cell.day}日`"
+                      @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, cell.day)"
+                    >
+                      <span class="font-medium text-gray-700 dark:text-gray-200">{{ cell.day }}</span>
+                      <span v-if="cell.count > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
+                        <span
+                          v-for="(s, si) in cell.sessions.slice(0, 4)"
+                          :key="si"
+                          class="inline-block h-1.5 w-1.5 rounded-full"
+                          :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'"
+                        />
+                        <span v-if="cell.count > 4" class="text-[10px] text-gray-400">+{{ cell.count - 4 }}</span>
+                      </span>
+                    </button>
+                  </template>
+                </div>
+                <div v-if="onlineCalendarSelected[item.gid]" class="mt-2 rounded-md bg-gray-50 p-2 dark:bg-gray-700/50">
+                  <div class="mb-1 flex items-center justify-between gap-2">
+                    <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
+                      {{ onlineCalendarSelected[item.gid].y }}-{{ onlineCalendarSelected[item.gid].m + 1 }}-{{ onlineCalendarSelected[item.gid].d }} 上线记录
+                    </span>
+                    <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, item.sessions).length }} 段</span>
+                  </div>
+                  <div v-if="selectedDaySessions(item.gid, item.sessions).length === 0" class="text-xs text-gray-400">该日无记录</div>
+                  <div v-else class="space-y-1">
+                    <div
+                      v-for="(s, idx) in selectedDaySessions(item.gid, item.sessions)"
+                      :key="idx"
+                      class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
+                    >
+                      <span class="inline-block h-1.5 w-1.5 rounded-full" :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'" />
+                      <span>{{ formatOnlineTime(s.onAt) }}</span>
+                      <span class="text-gray-400">→</span>
+                      <span>{{ s.offAt ? formatOnlineTime(s.offAt) : '仍在线' }}</span>
+                      <span class="rounded bg-gray-200 px-1.5 py-0.5 dark:bg-gray-600">在线 {{ formatOnlineDuration(s.durationMs || s.offAt - s.onAt || 0) }}</span>
+                      <span v-if="s.source === 'server_fallback'" class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">推算</span>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
