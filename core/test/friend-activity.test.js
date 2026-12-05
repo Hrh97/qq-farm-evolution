@@ -203,6 +203,30 @@ test('notePresenceFromBatch fires on last_online appearance/disappearance edges'
   assert.equal(activity.notePresenceFromBatch(11, leaveSec, now + 150_000), null);
 });
 
+// 2026-12-05 修复回归：进门回包确认离线（at_home=false + last_online>0）时，
+// 必须闭合在途真实会话。此前只记证据不关会话，导致 last_online 离线证据被记录、
+// 但真实段仍挂"在线中"，与服务端推算段（已含下线时刻）矛盾，显示"推算段已下线、
+// 真实段还在线"。noteOffline 自带 curOnAt<=0 守卫，无在途会话时是 no-op。
+test('noteEnterPresence 进门确认离线闭合在途真实会话', () => {
+  const activity = require('../src/services/friend-activity');
+  const hist = require('../src/services/friend-online-history');
+  activity.resetForTest();
+  hist.resetForTest();
+  const now = Date.now();
+  // 直接开真实会话（不经过 noteAtHomeEdge，避免 atHomeStates 干扰，专测进门路径
+  // 的 last_online 下线闭合：此时 noteAtHomeEdge(false) 的 prev=false 不触发
+  // noteOffline，只有本次新增的 noteOffline 能闭合会话）
+  assert.equal(hist.noteOnline(777, now, 'presence_online'), true);
+  assert.equal(hist.getHistory(777, now).online, true, '上线后应在线');
+  // 进门回包确认离线：at_home=false + last_online=离线时刻
+  const leaveSec = Math.floor((now + 120_000) / 1000);
+  activity.noteEnterPresence(777, { at_home: false, basic: { last_online: leaveSec, name: '测试好友' } }, now + 120_000);
+  const h = hist.getHistory(777, now + 120_000);
+  assert.equal(h.online, false, '进门确认离线后应闭合会话');
+  assert.equal(h.currentMs, 0, '闭合后无当前时长');
+  assert.equal(h.items.length, 1, '会话应记入已闭合列表');
+});
+
 // 2026-09-26 协议审查：LandsNotify 只有地块变化与 host_gid，可由他人放虫/
 // 偷菜触发——lands_push 只是活跃/地块变化证据，不再是在线源；在线 10s 窗
 // 由 at_home/presence_online 承担。2026-09-28 增补：social_item_placed

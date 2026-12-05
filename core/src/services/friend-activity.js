@@ -433,7 +433,14 @@ function noteEnterPresence(gid, enterReply, now = Date.now()) {
       const sec = toNum(enterReply && enterReply.basic && enterReply.basic.last_online);
       if (sec > 0) {
         lastOnlineMs = sec > 1e12 ? sec : sec > 1e9 ? sec * 1000 : now;
-        recordActivity(id, Math.min(lastOnlineMs, now), 'last_online', String(sec));
+        const offlineAt = Math.min(lastOnlineMs, now);
+        recordActivity(id, offlineAt, 'last_online', String(sec));
+        // 2026-12-05 修复：进门回包确认好友离线（at_home=false + last_online>0）时，
+        // 必须闭合在途真实在线会话。此前只记证据不关会话，导致 last_online 离线
+        // 证据被记录、但真实段仍挂"在线中"，与服务端推算段（已含下线时刻）矛盾，
+        // 显示"推算段已下线、真实段还在线"。noteOffline 自带 curOnAt<=0 守卫，
+        // 无在途会话时是 no-op，重复进门调用安全。
+        onlineHistory.noteOffline(id, offlineAt, 'last_online');
       }
     }
   } catch { /* 证据记录失败不影响进门主流程 */ }
