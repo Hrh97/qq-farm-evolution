@@ -27,6 +27,10 @@ const now = 1_700_100_000_000;
 
 test('服务端窗口滚动：第二条推算记录不会覆盖第一条', () => {
   hist.resetForTest();
+  // 固定裁剪时钟到测试基准 now：resetForTest 会把 nowFn 重置成真实
+  // Date.now()，若不固定，noteServerFallback 内部 pruneItems 用真实当前
+  // 时间裁剪，2023 年基准的推算段会被 31 天保留期裁光，读回为 0。
+  hist.setRetentionClock(() => now);
   // 第一次读：服务端窗口是 1 小时前
   const win1 = { gid: 777, lastLoginAt: now - 7_200_000, activeSource: 'last_online', activeAt: now - 7_200_000 + 600_000, online: false };
   const r1 = fb.recordServerFallbacks([win1], {}, now, hist);
@@ -56,6 +60,10 @@ test('推算段落盘后冷启动仍读回（重启不丢）', () => {
 
   // 模拟 worker 重启：清内存
   hist.resetForTest();
+  // 固定裁剪时钟到测试基准 now：resetForTest 会把 nowFn 重置成真实
+  // Date.now()，若不固定，noteServerFallback 内部 pruneItems 用真实当前
+  // 时间裁剪，2023 年基准的推算段会被 31 天保留期裁光，读回为 0。
+  hist.setRetentionClock(() => now);
   const h = hist.getHistory(777, now);
   assert.equal(h.items.length, 2, '冷启动读回两段');
 });
@@ -70,6 +78,10 @@ test('同一服务端窗口重复读不重复记录（幂等）', () => {
 
 test('实时会话覆盖服务端窗口时不留推算段', () => {
   hist.resetForTest();
+  // 固定裁剪时钟到测试基准 now：resetForTest 会把 nowFn 重置成真实
+  // Date.now()，若不固定，noteServerFallback 内部 pruneItems 用真实当前
+  // 时间裁剪，2023 年基准的推算段会被 31 天保留期裁光，读回为 0。
+  hist.setRetentionClock(() => now);
   const login = now - 3_600_000;
   const off = login + 900_000;
   // 实时会话已覆盖该窗口
@@ -85,6 +97,10 @@ test('实时会话覆盖服务端窗口时不留推算段', () => {
 
 test('实时与留存推算段合并展示，来源标记正确', () => {
   hist.resetForTest();
+  // 固定裁剪时钟到测试基准 now：resetForTest 会把 nowFn 重置成真实
+  // Date.now()，若不固定，noteServerFallback 内部 pruneItems 用真实当前
+  // 时间裁剪，2023 年基准的推算段会被 31 天保留期裁光，读回为 0。
+  hist.setRetentionClock(() => now);
   const t0 = now - 100_000;
   hist.noteOnline(999, t0, 'at_home');
   hist.noteOffline(999, t0 + 50_000, 'at_home');
