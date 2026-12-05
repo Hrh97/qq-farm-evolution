@@ -255,6 +255,10 @@ function getHistory(gid, now = Date.now()) {
   // 实时会话与推算会话合并：推算段若与实时段重叠则不重复计（实时优先）
   const realItems = s.items;
   const realSpans = realItems.map(it => ({ on: it.onAt, off: it.offAt || now }));
+  // 在途真实会话（最近一次上线边沿至今未闭合）也占一段实时区间：
+  // 推算段若与这段在途区间重叠，说明推算段与"还在在线"的实时段冲突，
+  // 必须过滤掉推算段，否则会出现"推算段已下线、真实段还在线"的矛盾展示。
+  if (s.curOnAt > 0) realSpans.push({ on: s.curOnAt, off: now });
   const serverItems = (s.serverItems || []).filter(si => {
     const off = si.offAt || now;
     return !realSpans.some(r => r.off >= si.onAt && r.on <= off);

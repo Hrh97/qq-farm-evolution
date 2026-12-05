@@ -121,3 +121,40 @@ test('保留期：超过 31 天的会话被裁掉，31 天内的保留', () => {
   assert.ok(h.items.every(it => it.offAt >= now - 31 * day), '保留的段都在 31 天内');
   hist.resetForTest();
 });
+
+test('推算段与在途真实段重叠时被过滤（不出现"推算段已下线、真实段还在线"）', () => {
+  hist.resetForTest();
+  const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 200_000); // 裁剪基准对齐造数时间
+  // 在途真实段：从 t0 上线，未下线（仍在线）
+  hist.noteOnline(999, t0, 'at_home');
+  // 推算段：从 t0-150s 到 t0+91s，终点晚于在途段起点 → 与在途段重叠
+  // （复现线上真实数据：推算段 10:05:38→10:08:41，在途真实段 10:07:10 上线）
+  hist.noteServerFallback(999, t0 - 150_000, t0 + 91_000, 241_000);
+  const h = hist.getHistory(999, t0 + 200_000);
+  assert.equal(h.online, true, '在途真实段仍在线');
+  assert.equal(h.since, t0, '在线起点取真实段');
+  // 推算段与在途真实段重叠，必须被过滤：items（已闭合段）里没有推算段，
+  // 在途段单独记在 curOnAt（体现为 online=true、totalCount=1）
+  assert.equal(h.items.length, 0, '重叠的推算段被过滤，items 里无推算段');
+  assert.equal(h.items.some(it => it.source === 'server_fallback'), false, '推算段不应出现在合并结果里');
+  assert.equal(h.totalCount, 1, '在途真实段计入总段数');
+});
+
+test('推算段与已闭合真实段重叠时被过滤，与在途段不重叠则保留', () => {
+  hist.resetForTest();
+  const t0 = 1_700_000_000_000;
+  hist.setRetentionClock(() => t0 + 400_000);
+  // 已闭合真实段：t0 → t0+50s
+  hist.noteOnline(888, t0, 'at_home');
+  hist.noteOffline(888, t0 + 50_000, 'last_online');
+  // 推算段 A：与已闭合段重叠（t0+10s → t0+60s），应被过滤
+  hist.noteServerFallback(888, t0 + 10_000, t0 + 60_000, 50_000);
+  // 推算段 B：在已闭合段之后、在途段之前（t0+120s → t0+180s），不重叠，应保留
+  hist.noteServerFallback(888, t0 + 120_000, t0 + 180_000, 60_000);
+  const h = hist.getHistory(888, t0 + 400_000);
+  assert.equal(h.online, false, '无在途段');
+  // 合并结果：已闭合真实段 + 推算段 B（推算段 A 被过滤）
+  assert.equal(h.items.length, 2, '重叠推算段被过滤，不重叠的保留');
+  assert.equal(h.items.filter(it => it.source === 'server_fallback').length, 1, '只保留不重叠的推算段');
+});
