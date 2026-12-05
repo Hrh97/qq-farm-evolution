@@ -305,6 +305,25 @@ function listKnownGids() {
   return [...sessions.keys()].filter((id) => id > 0);
 }
 
+/**
+ * 列出所有在途会话（curOnAt>0，即"上线边沿已记录、尚未收到下线边沿"的会话）。
+ *
+ * 供实时活性探测使用：这些会话的"在线中"靠被动边沿判定，bot 不查就抓不到下线，
+ * 会一直挂着假在线。活性探测取这份在途清单，用好友快照复核并闭合。
+ *
+ * 返回 [{ gid, curOnAt, curSource }]，按上线时刻从新到旧。
+ */
+function listInFlightSessions() {
+  ensureDiskLoaded();
+  const out = [];
+  for (const [gid, s] of sessions) {
+    if (!s || Number(s.curOnAt) <= 0) continue;
+    out.push({ gid, curOnAt: Number(s.curOnAt), curSource: s.curSource || '' });
+  }
+  out.sort((a, b) => b.curOnAt - a.curOnAt);
+  return out;
+}
+
 function resetForTest() {
   sessions.clear();
   diskLoadedAccount = null;
@@ -334,6 +353,7 @@ module.exports = {
   getHistory,
   getHistoryFor,
   listKnownGids,
+  listInFlightSessions,
   resetForTest,
   setRetentionClock,
   capsule,

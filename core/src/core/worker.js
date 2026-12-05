@@ -377,6 +377,49 @@ function startRanchAutomationTimer() {
         workerScheduler.setIntervalTask('sweet_potato_automation', 30000, onTimer_sweet_potato_automation, { preventOverlap: true });
 }
 
+// 好友在线实时活性探测：在途会话（curOnAt>0）靠被动边沿判定在线，bot 不查就抓不到
+// 下线边沿，会一直挂着假在线、时长虚增。本定时器定期用好友快照的活跃证据复核
+// 每个在途会话，明确离线或活性停滞超时 → 触发 noteOffline 闭合，消除停滞边沿。
+// 走既有 getFriendsList 缓存通道（无缓存才发一次共享 RPC），不额外发请求。
+async function onTimer_friend_liveness_probe() {
+    if (!isRunning || !loginReady || friendSyncPaused) return;
+    try {
+        const history = require('../services/friend-online-history');
+        const liveness = require('../services/friend-online-liveness');
+        const inFlight = history.listInFlightSessions();
+        if (!inFlight.length) return; // 无在途会话，无需复核
+        // 取好友快照（含 online/activeAt/activeSource 活跃证据）；失败降级为空，不闭合任何会话
+        let friends = [];
+        try {
+            const { getFriendsList } = require('../services/friend-land-analyzer');
+            friends = (await getFriendsList(false)) || [];
+        } catch { friends = []; }
+        const snapshots = {};
+        for (const f of friends) {
+            const gid = Number(f && f.gid);
+            if (Number.isFinite(gid) && gid > 0) snapshots[gid] = f;
+        }
+        const now = Date.now();
+        const actions = liveness.probeInFlight(inFlight, snapshots, now);
+        for (const act of actions) {
+            // 闭合在途会话：offAt 为活性判定出的离线时刻，source 标记活性探测
+            history.noteOffline(act.gid, act.offAt, 'liveness_' + act.reason);
+            log('好友在线', '活性探测闭合停滞会话', {
+                module: 'friend-online', event: act.reason,
+                gid: act.gid, offAt: act.offAt,
+            });
+        }
+    } catch (e) {
+        log('好友在线', '活性探测异常，忽略本轮', { module: 'friend-online', event: 'liveness_probe_error', error: String(e && e.message || e) });
+    }
+}
+
+function startFriendLivenessProbeTimer() {
+    if (!loginReady) return;
+    if (!workerScheduler.has('friend_liveness_probe'))
+        workerScheduler.setIntervalTask('friend_liveness_probe', 60000, onTimer_friend_liveness_probe, { preventOverlap: true });
+}
+
 // 神秘商人可能在登录后的任意时间出现；登录后先检查，并持续短周期探测。
 function stopMysteryShopAutoBuyTimer() {
     workerScheduler.clear('mystery_shop_auto_buy_initial');
@@ -2368,6 +2411,7 @@ async function onLoginReady() {
     startDailyRoutineTimer();
     startMysteryShopAutoBuyTimer();
     startRanchAutomationTimer();
+    startFriendLivenessProbeTimer();
 
     syncStatus();
 }
