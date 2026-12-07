@@ -187,6 +187,32 @@ function sendToMaster(message) {
     }
 }
 
+const plantingReminders = require('../services/linked-planting-reminder');
+const { linkedHarvest, isCurrentLink, currentDelivery } = require('../services/linked-harvest');
+linkedHarvest.bind(sendToMaster);
+
+async function onLinkedHarvestReady(msg) {
+    const accountId = process.env.FARM_ACCOUNT_ID;
+    const gid = toNum(getUserState()?.gid);
+    if (!loginReady || !isRunning || !gid || accountId !== msg.mainId || gid === Number(msg.smallGid)
+        || !Array.isArray(msg.landIds) || !msg.landIds.length) return;
+    const current = () => currentDelivery(msg) && loginReady && isRunning
+        && toNum(getUserState()?.gid) === gid && isCurrentLink(msg.smallId, accountId, msg.linkId);
+    if (!current()) return;
+    sendToMaster({ type: 'linked_harvest_actor', sourceEpoch: process.env.FARM_SESSION_EPOCH || '', at: Date.now(), smallId: msg.smallId,
+        smallGid: msg.smallGid, mainGid: gid, linkId: msg.linkId });
+    const automation = getAutomation();
+    linkedHarvest.noteReady(msg, automation.friend && automation.friend_steal, log);
+    if (friendSyncPaused || pauseRemainMsNow() > 0 || !automation.friend || !automation.friend_steal
+        || !require('../runtime/linked-account-wire').supportsLinkedHarvestGuard()) return;
+    await checkFriends({ onlySteal: true, linkedTarget: {
+        gid: Number(msg.smallGid), landIds: new Set(msg.landIds), crops: msg.crops || {}, current,
+        wireGuard: { role: 'visitor', smallId: msg.smallId, mainId: accountId, linkId: msg.linkId,
+          gameGid: gid, smallGid: msg.smallGid, at: msg.at,
+          smallGeneration: msg.smallGeneration, mainGeneration: msg.mainGeneration },
+    } });
+}
+
 /** 监听主进程消息 */
 let sessionMasterHandler = null;
 function onMasterMessage(handler) {
@@ -286,6 +312,34 @@ let lastDailyRunDate = '';
 let friendSyncPaused = false;
 
 const workerScheduler = createScheduler('worker');
+let ripenClock;
+function initializeScheduledRipen() {
+    if (!ripenClock) {
+        const { createRipenClock } = require('../services/scheduled-ripen-clock');
+        const legacyBusinessTimers = process.env.FARM_SESSION_BUSINESS === '1' && !workerScheduler.bindCheckpointScope;
+        ripenClock = createRipenClock({
+            scheduler: legacyBusinessTimers ? null : createScheduler('scheduled-ripen'),
+            runDue: callback => require('../services/business-state').businessProducer('scheduled-ripen:daily-ripen', callback),
+            state: require('../services/scheduled-ripen-state'),
+            accountId: () => process.env.FARM_ACCOUNT_ID,
+            connection: () => {
+                const socket = isRunning && loginReady ? getWs() : null;
+                return socket?.readyState === 1 ? { socket, gid: getUserState()?.gid } : null;
+            },
+            paused: () => friendSyncPaused || pauseRemainMsNow() > 0,
+            run: options => require('../services/scheduled-ripen').runScheduledRipening(options),
+            report: result => log('农场', `定时催熟：${result.message}`, {
+                module: 'farm', event: '定时催熟', result: result.status,
+            }),
+        });
+    }
+    return ripenClock;
+}
+
+function refreshScheduledRipen() {
+    initializeScheduledRipen().refresh();
+}
+
 
 /** 每日任务是否启用 */
 function isDailyRoutineEnabled() { return true; }
@@ -1316,6 +1370,14 @@ onMasterMessage(async (msg) => {
         } else if (msg.type === 'config_sync') {
             applyRuntimeConfig(msg.config || {}, true);
             globalThis.__farmSessionBridge?.setAppliedRevision(appliedConfigRevision);
+        } else if (msg.type === 'linked_planting_prompt') {
+            if (loginReady && isRunning) plantingReminders.receivePlantingReminder(process.env.FARM_ACCOUNT_ID, msg);
+        } else if (msg.type === 'linked_harvest_ready') {
+            // Leave the management channel free for config_sync, pause and stop while a visit awaits game I/O.
+            void require('../services/business-state').businessTask('linked:harvest', () => onLinkedHarvestReady(msg))
+                .catch(() => log('账号联动', '本次联动巡查未完成，小号将重新核对土地', { event: '联动巡查', result: 'deferred' }));
+        } else if (msg.type === 'linked_harvest_actor') {
+            linkedHarvest.acceptActor(process.env.FARM_ACCOUNT_ID, getUserState()?.gid, msg);
         } else if (msg.type === 'watchdog_ping') {
             sendToMaster({ type: 'watchdog_pong', at: msg.at || Date.now() });
         }
@@ -1363,6 +1425,7 @@ async function stopBot() {
     saveStats();
     isRunning = false;
     loginReady = false;
+    ripenClock?.stop();
     friendSyncPaused = false;
 
     clearSentinel();
@@ -1636,6 +1699,10 @@ async function handleApiCall(msg) {
 
     try {
         switch (method) {
+            case 'refreshScheduledRipen':
+                refreshScheduledRipen();
+                result = { ok: true };
+                break;
             case 'feedDog':
                 result = await require('../services/manual-commerce').guardedDogFeeding(args[0]);
                 break;
@@ -2187,6 +2254,7 @@ async function getDailyGiftOverview() {
 function syncStatus() {
     if (!process.send && !parentPort) return;
 
+    ripenClock?.refresh(true);
     const userState = getUserState();
     const ws = getWs();
     const connected = globalThis.__farmSessionBridge
@@ -2347,6 +2415,7 @@ function bindWorkerReadyEvents() {
 
 async function onLoginReady() {
     loginReady = true;
+    refreshScheduledRipen();
 
     bindWorkerReadyEvents();
 
@@ -2461,6 +2530,7 @@ function bindWorkerNetworkEvents() {
     onDisconnectHandler = () => {
         if (!loginReady) return;
         loginReady = false;
+        ripenClock?.stop();
         log('系统', '连接断开，暂停自动化任务，等待重连...');
     };
     networkEvents.on('disconnect', onDisconnectHandler);
@@ -2551,6 +2621,7 @@ function onTimer_ws_error_cleanup() {
             }
 
 function bindWorkerSessionState() {
+    initializeScheduledRipen();
     require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation);
     workerScheduler.bindIntervalTask('ranch_automation', onTimer_ranch_automation);
     workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
@@ -2582,6 +2653,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
     onSentinelPreEnterTimer = require('../services/business-state').wrapBusinessFunction('worker:sentinelPreEnter', onSentinelPreEnterTimer);
     module.exports.sessionRuntime = {
         refreshRewardsSchedule: () => {
+            refreshScheduledRipen();
             startRanchAutomationTimer();
             // Active rewardSchedule scope, never the checkpoint preparation gate.
             require('../services/fertilizer-watch').retireFertilizerWatchMode();

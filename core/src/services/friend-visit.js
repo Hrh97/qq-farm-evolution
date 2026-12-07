@@ -66,6 +66,22 @@ const crypto = require('node:crypto');
 const { strictServerBusinessError, strictBudgetRejection } = require('./operation-error-meta');
 const visitDiagnosticSalt = crypto.randomBytes(32);
 const visitDiagnosticWindows = new Map();
+// The optional query and the subsequent write have separate server replies.
+const reportedPrecheckOutcomes = new Set();
+function reportPrecheckOutcome(check, action, targets, confirmed) {
+  if (!check?.inconclusiveOperationId || targets === 0) return;
+  const result = confirmed === targets ? 'ok' : confirmed > 0 ? 'partial' : 'unconfirmed';
+  const signature = `${action}:${check.inconclusiveOperationId}:${result}`;
+  if (reportedPrecheckOutcomes.has(signature) || reportedPrecheckOutcomes.size >= 64) return;
+  try {
+    log('好友', `${action}：${targets} 块目标地中，${confirmed} 块对应的请求收到成功回执（资格查询返回 1000020）`, {
+      module: 'friend', event: '好友操作回执', result, operationId: check.inconclusiveOperationId,
+      action, targetLands: targets, acknowledgedLands: confirmed,
+    });
+    reportedPrecheckOutcomes.add(signature);
+  } catch { /* A diagnostic sink cannot change the action result. */ }
+}
+
 function visitTrace(gid) {
   return { visitTrace: crypto.randomUUID(), targetRef: crypto.createHmac('sha256', visitDiagnosticSalt).update(String(gid)).digest('hex').slice(0, 16) };
 }
@@ -89,7 +105,7 @@ function noteVisitFailure(trace, phase, count, error, details = {}) {
 
 // A non-business failure can mean an already-sent write has an unknown result.
 // Stop this visit and keep its due evidence for a new land read, not a replay.
-async function stealVisitBatch(gid, targetLands, analysis, trace) {
+async function stealVisitBatch(gid, targetLands, analysis, trace, linked) {
   const result = { stolen: 0, stolenQty: 0, stolenItems: [], stolenNames: [], interrupted: false };
   const collect = (reply, ids) => {
     const got = sumHarvestItemCount(reply);
@@ -100,7 +116,7 @@ async function stealVisitBatch(gid, targetLands, analysis, trace) {
       if (info) result.stolenNames.push(info.name);
     }
   };
-  try { collect(await stealHarvest(gid, targetLands), targetLands); }
+  try { collect(await stealHarvest(gid, targetLands, linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), targetLands); }
   catch (error) {
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
@@ -108,7 +124,8 @@ async function stealVisitBatch(gid, targetLands, analysis, trace) {
     } else if (isPriorityGid(gid)) {
       let finalError = error;
       for (const landId of targetLands) {
-        try { collect(await stealHarvest(gid, [landId]), [landId]); }
+        if (linked && !linked.current()) break;
+        try { collect(await stealHarvest(gid, [landId], linked ? { all: false, linkedHarvestGuard: linked.wireGuard } : undefined), [landId]); }
         catch (singleError) {
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
@@ -207,6 +224,14 @@ async function doFriendOperation(gid, opType) {
     return { ok: false, message: '无效好友ID', opType };
   }
 
+  function stoppedByPrecheck(check) {
+    return { ok: !check.deferred, opType, count: 0,
+      message: check.deferred ? '资格查询暂缓，本次未执行' : '服务端当前不允许该操作' };
+  }
+  function missingReceipt(action) {
+    return { ok: false, opType, count: 0, message: `${action}未取得成功回执（资格查询返回 1000020）` };
+  }
+
   // Enter friend's farm
   let enterReply;
   const wlAttempt = noteWatchlistEnter(numericGid);
@@ -241,9 +266,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkCanOperateRemote(numericGid, 0x2714); // 10004
-      if (!canOp.canOperate) {
-        return { ok: true, opType, count: 0, message: 'Ta已经被偷的精光了QAQ' };
-      }
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
       const stealCount = canOp.canStealNum > 0
         ? canOp.canStealNum
@@ -257,6 +280,8 @@ async function doFriendOperation(gid, opType) {
         id => stealHarvest(numericGid, id).then(r => { stolenQty += sumHarvestItemCount(r).total; })
       );
 
+      reportPrecheckOutcome(canOp, '偷菜', targetLands.length, okCount);
+      if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('偷菜');
       if (okCount > 0) {
         recordOperation('steal', stolenQty || okCount);
         try {
@@ -286,9 +311,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkCanOperateRemote(numericGid, 0x2717); // 10007
-      if (!canOp.canOperate) {
-        return { ok: true, opType, count: 0, message: '浇水失败，来晚一步，可惜' };
-      }
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
       okCount = await runBatchWithFallback(
         analysis.needWater,
@@ -296,6 +319,8 @@ async function doFriendOperation(gid, opType) {
         id => helpWater(numericGid, id)
       );
 
+      reportPrecheckOutcome(canOp, '浇水', analysis.needWater.length, okCount);
+      if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('浇水');
       if (okCount > 0) recordOperation('helpWater', okCount);
       return { ok: true, opType, count: okCount, message: `浇水完成 ${okCount} 块` };
     }
@@ -307,9 +332,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkCanOperateRemote(numericGid, 0x2715); // 10005
-      if (!canOp.canOperate) {
-        return { ok: true, opType, count: 0, message: '除草失败，来晚一步，可惜' };
-      }
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
       okCount = await runBatchWithFallback(
         analysis.needWeed,
@@ -317,6 +340,8 @@ async function doFriendOperation(gid, opType) {
         id => helpWeed(numericGid, id)
       );
 
+      reportPrecheckOutcome(canOp, '除草', analysis.needWeed.length, okCount);
+      if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('除草');
       if (okCount > 0) recordOperation('helpWeed', okCount);
       return { ok: true, opType, count: okCount, message: `除草完成 ${okCount} 块` };
     }
@@ -328,9 +353,7 @@ async function doFriendOperation(gid, opType) {
       }
 
       const canOp = await checkCanOperateRemote(numericGid, 0x2716); // 10006
-      if (!canOp.canOperate) {
-        return { ok: true, opType, count: 0, message: '除虫失败，来晚一步，可惜' };
-      }
+      if (!canOp.canOperate) return stoppedByPrecheck(canOp);
 
       okCount = await runBatchWithFallback(
         analysis.needBug,
@@ -338,6 +361,8 @@ async function doFriendOperation(gid, opType) {
         id => helpInsecticide(numericGid, id)
       );
 
+      reportPrecheckOutcome(canOp, '除虫', analysis.needBug.length, okCount);
+      if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('除虫');
       if (okCount > 0) recordOperation('helpBug', okCount);
       return { ok: true, opType, count: okCount, message: `除虫完成 ${okCount} 块` };
     }
@@ -371,6 +396,7 @@ async function doFriendOperation(gid, opType) {
         const result = targets.length > 0
           ? await putInsectsDetailed(numericGid, targets)
           : { ok: 0, failed: [] };
+        reportPrecheckOutcome(canPutBug, '放虫', targets.length, result.ok);
         bugCount = result.ok;
         failedMsgs = failedMsgs.concat(
           (result.failed || []).map(f => `放虫#${f.landId}:${f.reason}`)
@@ -389,6 +415,7 @@ async function doFriendOperation(gid, opType) {
         const result = targets.length > 0
           ? await putWeedsDetailed(numericGid, targets)
           : { ok: 0, failed: [] };
+        reportPrecheckOutcome(canPutWeed, '放草', targets.length, result.ok);
         weedCount = result.ok;
         failedMsgs = failedMsgs.concat(
           (result.failed || []).map(f => `放草#${f.landId}:${f.reason}`)
@@ -509,6 +536,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
       const targetLands = analysis.stealable.slice(0, stealCount);
       const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
         await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace);
+      reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stopVisit = true;
       if (stolen > 0) {
         const namesStr = [...new Set(stolenNames)].join('/');
@@ -544,7 +572,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
           list: analysis.needWeed,
           fn: helpWeed,
           key: 'weed',
-          name: '草',
+          name: '草', action: '除草',
           record: 'helpWeed',
         },
         {
@@ -553,7 +581,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
           list: analysis.needBug,
           fn: helpInsecticide,
           key: 'bug',
-          name: '虫',
+          name: '虫', action: '除虫',
           record: 'helpBug',
         },
         {
@@ -562,7 +590,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
           list: analysis.needWater,
           fn: helpWater,
           key: 'water',
-          name: '水',
+          name: '水', action: '浇水',
           record: 'helpWater',
         },
       ];
@@ -581,6 +609,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
               id => opt.fn(gid, id, expLimitEnabled),
               () => { stopVisit = true; }
             );
+            reportPrecheckOutcome(canOp, opt.action, opt.list.length, okCount);
             if (okCount > 0) {
               actionLogs.push(`${opt.name}${okCount}`);
               tally[opt.key] += okCount;
@@ -601,20 +630,23 @@ async function visitFriend(friend, tally, myGid, accountId) {
   let putWeedCount = 0;
   const badFailedMsgs = [];
 
-  if (badEnabled && !stopVisit) {
-    const canPutBug = await checkCanOperateRemote(gid, PUT_BUG_OPERATION_ID);
-    if (canPutBug.deferred === true) stopVisit = true;
-    const canPutWeed = stopVisit ? { canOperate: false } : await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID);
-    if (canPutWeed.deferred === true) stopVisit = true;
+  if (badEnabled && !stopVisit && getBadRemainingTimes() > 0) {
+    const hasBugTarget = analysis.canPutBug.length > 0 && getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
+    const hasWeedTarget = analysis.canPutWeed.length > 0 && getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
+    const canPutBug = hasBugTarget ? await checkCanOperateRemote(gid, PUT_BUG_OPERATION_ID) : null;
+    if (canPutBug?.deferred === true) stopVisit = true;
+    const canPutWeed = !stopVisit && hasWeedTarget ? await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID) : null;
+    if (canPutWeed?.deferred === true) stopVisit = true;
 
     // Put insects
-    if (!stopVisit && analysis.canPutBug.length > 0 && canPutBug.canOperate && getBadRemainingTimes() > 0) {
+    if (!stopVisit && canPutBug?.canOperate && getBadRemainingTimes() > 0) {
       const remainingBug = Math.min(
         getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutBug.slice(0, remainingBug);
       const result = await putInsectsDetailed(gid, targets);
+      reportPrecheckOutcome(canPutBug, '放虫', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放虫#${f.landId}:${f.reason}`));
       if (okCount > 0) {
@@ -627,13 +659,14 @@ async function visitFriend(friend, tally, myGid, accountId) {
     }
 
     // Put weeds
-    if (!stopVisit && analysis.canPutWeed.length > 0 && canPutWeed.canOperate && getBadRemainingTimes() > 0) {
+    if (!stopVisit && canPutWeed?.canOperate && getBadRemainingTimes() > 0) {
       const remainingWeed = Math.min(
         getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutWeed.slice(0, remainingWeed);
       const result = await putWeedsDetailed(gid, targets);
+      reportPrecheckOutcome(canPutWeed, '放草', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放草#${f.landId}:${f.reason}`));
       if (okCount > 0) {
@@ -860,6 +893,17 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 
   const plantBlacklist = getPlantBlacklist(accountId);
   const analysis = analyzeFriendLands(lands, myGid, name, { plantBlacklist });
+  const linked = options.linkedTarget;
+  if (linked) {
+    const { cropStamp } = require('./linked-harvest');
+    const currentPlots = new Set(lands.filter(land => {
+      const id = toNum(land.id);
+      return linked.landIds.has(id) && linked.crops[id] && linked.crops[id] === cropStamp(land.plant)
+        && !land.plant.stealers?.some(actor => String(actor) === String(myGid));
+    }).map(land => toNum(land.id)));
+    analysis.stealable = toNum(enterReply.basic?.gid) === gid
+      ? analysis.stealable.filter(id => currentPlots.has(id)) : [];
+  }
   const actionLogs = [];
   let stealAttemptFailed = false;
 
@@ -886,16 +930,17 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
   }
 
   // Steal
-  if (analysis.stealable.length > 0) {
-    const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
+  if (analysis.stealable.length > 0 && (!linked || linked.current())) {
+    const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
-    if (canOp.canOperate) {
+    if (canOp.canOperate && (!linked || linked.current())) {
       const stealCount = canOp.canStealNum > 0
         ? canOp.canStealNum
         : analysis.stealable.length;
       const targetLands = analysis.stealable.slice(0, stealCount);
       const { stolen, stolenQty, stolenItems, stolenNames, interrupted } =
-        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace);
+        await stealVisitBatch(gid, targetLands, analysis, diagnosticTrace, linked);
+      reportPrecheckOutcome(canOp, '偷菜', targetLands.length, stolen);
       if (interrupted) stealAttemptFailed = true;
       if (stolen > 0) {
         const namesStr = [...new Set(stolenNames)].join('/');
@@ -1020,7 +1065,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
       list: analysis.needWeed,
       fn: helpWeed,
       key: 'weed',
-      name: '草',
+      name: '草', action: '除草',
       record: 'helpWeed',
     },
     {
@@ -1029,7 +1074,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
       list: analysis.needBug,
       fn: helpInsecticide,
       key: 'bug',
-      name: '虫',
+      name: '虫', action: '除虫',
       record: 'helpBug',
     },
     {
@@ -1038,7 +1083,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
       list: analysis.needWater,
       fn: helpWater,
       key: 'water',
-      name: '水',
+      name: '水', action: '浇水',
       record: 'helpWater',
     },
   ];
@@ -1059,6 +1104,7 @@ async function visitFriendForHelp(friend, tally, myGid, accountId, ignoreExpLimi
           id => opt.fn(gid, id, useExpCheck),
           () => { stopVisit = true; }
         );
+        reportPrecheckOutcome(canOp, opt.action, opt.list.length, okCount);
         if (okCount > 0) {
           actionLogs.push(`${opt.name}${okCount}`);
           tally[opt.key] += okCount;
@@ -1168,6 +1214,7 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
       }
       try {
         const put = await putFn(gid, targets);
+        reportPrecheckOutcome(canOp, kind === 'bug' ? '放虫' : '放草', targets.length, put?.ok || 0);
         if (put && put.ok > 0) {
           result[kind] += put.ok;
           tally[tallyKey] += put.ok;
@@ -1175,6 +1222,7 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
           result.reasons.push(`${kind}_rejected`);
         }
       } catch {
+        reportPrecheckOutcome(canOp, kind === 'bug' ? '放虫' : '放草', targets.length, 0);
         result.reasons.push(`${kind}_error`);
       }
     } catch {
