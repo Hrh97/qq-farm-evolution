@@ -198,7 +198,7 @@ const archivedOnlineHistoryItems = computed(() =>
         fallbackCount: items.filter((s: any) => s?.source === 'server_fallback').length,
       }
     })
-    .filter((item: any) => item.sessions.length > 0 || item.totalMs > 0),
+    .filter((item: any) => (item.sessions ?? []).length > 0 || item.totalMs > 0),
 )
 
 // ---- 在线记录日历（按自然月聚合上线/下线段）----
@@ -287,7 +287,7 @@ function calendarMonthSummary(sessions: any[], month: { y: number, m: number }) 
   let totalMs = 0
   for (const cell of cells) {
     if (cell.blank) continue
-    count += cell.count || 0
+    count += (cell.count ?? 0) || 0
     totalMs += cell.totalMs || 0
   }
   return { count, totalMs }
@@ -1190,7 +1190,7 @@ async function handleBatchAddKnownFriendGids() {
                 <div v-if="item.fallbackCount > 0" class="mb-2 text-xs text-amber-600 dark:text-amber-400">
                   其中 {{ item.fallbackCount }} 段为服务端推算（bot 未在场时错过，已逐段留存）
                 </div>
-                <div v-if="item.sessions.length === 0" class="text-xs text-gray-400">暂无在线记录（检测到上线/下线边沿后自动记录）</div>
+                <div v-if="(item.sessions ?? []).length === 0" class="text-xs text-gray-400">暂无在线记录（检测到上线/下线边沿后自动记录）</div>
                 <div v-else>
                   <!-- 月份导航 -->
                   <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -1214,36 +1214,36 @@ async function handleBatchAddKnownFriendGids() {
                       >本月</button>
                     </div>
                     <span class="text-xs text-gray-400">
-                      当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary(item.sessions, calendarMonth(item.gid)).count }}</b> 段 ·
-                      <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary(item.sessions, calendarMonth(item.gid)).totalMs) }}</b>
+                      当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary((item.sessions ?? []), calendarMonth(item.gid)).count }}</b> 段 ·
+                      <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary((item.sessions ?? []), calendarMonth(item.gid)).totalMs) }}</b>
                     </span>
                   </div>
                   <!-- 周历网格 -->
                   <div class="grid grid-cols-7 gap-1 text-center text-xs">
                     <div v-for="w in ['日', '一', '二', '三', '四', '五', '六']" :key="w" class="py-1 text-gray-400">{{ w }}</div>
-                    <template v-for="(cell, ci) in buildOnlineCalendar(item.sessions, calendarMonth(item.gid)).cells" :key="ci">
+                    <template v-for="(cell, ci) in buildOnlineCalendar((item.sessions ?? []), calendarMonth(item.gid)).cells" :key="ci">
                       <div v-if="cell.blank" class="min-h-[3.2rem] rounded-md bg-gray-50/60 dark:bg-gray-800/40"></div>
                       <button
                         v-else
                         class="group flex min-h-[3.2rem] flex-col items-center justify-center rounded-md border transition"
                         :class="[
                           cell.isToday ? 'border-blue-400 ring-1 ring-blue-400/60' : 'border-gray-200 dark:border-gray-700',
-                          cell.count > 0
+                          (cell.count ?? 0) > 0
                             ? (cell.hasFallback ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50' : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50')
                             : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-800/50 dark:hover:bg-gray-700/60',
                         ]"
-                        :title="cell.count > 0 ? `${cell.day}日上线 ${cell.count} 次` : `${cell.day}日`"
-                        @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, cell.day)"
+                        :title="(cell.count ?? 0) > 0 ? `${(cell.day ?? 0)}日上线 ${(cell.count ?? 0)} 次` : `${(cell.day ?? 0)}日`"
+                        @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, (cell.day ?? 0))"
                       >
-                        <span class="font-medium text-gray-700 dark:text-gray-200">{{ cell.day }}</span>
-                        <span v-if="cell.count > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
+                        <span class="font-medium text-gray-700 dark:text-gray-200">{{ (cell.day ?? 0) }}</span>
+                        <span v-if="(cell.count ?? 0) > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
                           <span
-                            v-for="(s, si) in cell.sessions.slice(0, 4)"
+                            v-for="(s, si) in (cell.sessions ?? []).slice(0, 4)"
                             :key="si"
                             class="inline-block h-1.5 w-1.5 rounded-full"
                             :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'"
                           />
-                          <span v-if="cell.count > 4" class="text-[10px] text-gray-400">+{{ cell.count - 4 }}</span>
+                          <span v-if="(cell.count ?? 0) > 4" class="text-[10px] text-gray-400">+{{ (cell.count ?? 0) - 4 }}</span>
                         </span>
                       </button>
                     </template>
@@ -1252,14 +1252,14 @@ async function handleBatchAddKnownFriendGids() {
                   <div v-if="onlineCalendarSelected[item.gid]" class="mt-2 rounded-md bg-gray-50 p-2 dark:bg-gray-700/50">
                     <div class="mb-1 flex items-center justify-between gap-2">
                       <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
-                        {{ onlineCalendarSelected[item.gid].y }}-{{ onlineCalendarSelected[item.gid].m + 1 }}-{{ onlineCalendarSelected[item.gid].d }} 上线记录
+                        {{ onlineCalendarSelected[item.gid]?.y }}-{{ (onlineCalendarSelected[item.gid]?.m ?? 0) + 1 }}-{{ onlineCalendarSelected[item.gid]?.d }} 上线记录
                       </span>
-                      <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, item.sessions).length }} 段</span>
+                      <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, (item.sessions ?? [])).length }} 段</span>
                     </div>
-                    <div v-if="selectedDaySessions(item.gid, item.sessions).length === 0" class="text-xs text-gray-400">该日无记录</div>
+                    <div v-if="selectedDaySessions(item.gid, (item.sessions ?? [])).length === 0" class="text-xs text-gray-400">该日无记录</div>
                     <div v-else class="space-y-1">
                       <div
-                        v-for="(s, idx) in selectedDaySessions(item.gid, item.sessions)"
+                        v-for="(s, idx) in selectedDaySessions(item.gid, (item.sessions ?? []))"
                         :key="idx"
                         class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
                       >
@@ -1314,7 +1314,7 @@ async function handleBatchAddKnownFriendGids() {
                 <span class="text-xs text-gray-400">累计 {{ formatOnlineDuration(item.totalMs) }}</span>
               </div>
               <!-- 在线记录日历（与重点监控主区一致） -->
-              <div v-if="item.sessions.length > 0" class="mt-2">
+              <div v-if="(item.sessions ?? []).length > 0" class="mt-2">
                 <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <div class="flex items-center gap-1">
                     <button
@@ -1336,35 +1336,35 @@ async function handleBatchAddKnownFriendGids() {
                     >本月</button>
                   </div>
                   <span class="text-xs text-gray-400">
-                    当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary(item.sessions, calendarMonth(item.gid)).count }}</b> 段 ·
-                    <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary(item.sessions, calendarMonth(item.gid)).totalMs) }}</b>
+                    当月 <b class="text-gray-700 dark:text-gray-200">{{ calendarMonthSummary((item.sessions ?? []), calendarMonth(item.gid)).count }}</b> 段 ·
+                    <b class="text-gray-700 dark:text-gray-200">{{ formatOnlineDuration(calendarMonthSummary((item.sessions ?? []), calendarMonth(item.gid)).totalMs) }}</b>
                   </span>
                 </div>
                 <div class="grid grid-cols-7 gap-1 text-center text-xs">
                   <div v-for="w in ['日', '一', '二', '三', '四', '五', '六']" :key="w" class="py-1 text-gray-400">{{ w }}</div>
-                  <template v-for="(cell, ci) in buildOnlineCalendar(item.sessions, calendarMonth(item.gid)).cells" :key="ci">
+                  <template v-for="(cell, ci) in buildOnlineCalendar((item.sessions ?? []), calendarMonth(item.gid)).cells" :key="ci">
                     <div v-if="cell.blank" class="min-h-[3.2rem] rounded-md bg-gray-50/60 dark:bg-gray-800/40"></div>
                     <button
                       v-else
                       class="group flex min-h-[3.2rem] flex-col items-center justify-center rounded-md border transition"
                       :class="[
                         cell.isToday ? 'border-blue-400 ring-1 ring-blue-400/60' : 'border-gray-200 dark:border-gray-700',
-                        cell.count > 0
+                        (cell.count ?? 0) > 0
                           ? (cell.hasFallback ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50' : 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/30 dark:hover:bg-blue-900/50')
                           : 'bg-gray-50 hover:bg-gray-100 dark:bg-gray-800/50 dark:hover:bg-gray-700/60',
                       ]"
-                      :title="cell.count > 0 ? `${cell.day}日上线 ${cell.count} 次` : `${cell.day}日`"
-                      @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, cell.day)"
+                      :title="(cell.count ?? 0) > 0 ? `${(cell.day ?? 0)}日上线 ${(cell.count ?? 0)} 次` : `${(cell.day ?? 0)}日`"
+                      @click="selectCalendarDay(item.gid, calendarMonth(item.gid).y, calendarMonth(item.gid).m, (cell.day ?? 0))"
                     >
-                      <span class="font-medium text-gray-700 dark:text-gray-200">{{ cell.day }}</span>
-                      <span v-if="cell.count > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
+                      <span class="font-medium text-gray-700 dark:text-gray-200">{{ (cell.day ?? 0) }}</span>
+                      <span v-if="(cell.count ?? 0) > 0" class="mt-0.5 flex flex-wrap items-center justify-center gap-0.5">
                         <span
-                          v-for="(s, si) in cell.sessions.slice(0, 4)"
+                          v-for="(s, si) in (cell.sessions ?? []).slice(0, 4)"
                           :key="si"
                           class="inline-block h-1.5 w-1.5 rounded-full"
                           :class="s.source === 'server_fallback' ? 'bg-amber-400' : 'bg-blue-400'"
                         />
-                        <span v-if="cell.count > 4" class="text-[10px] text-gray-400">+{{ cell.count - 4 }}</span>
+                        <span v-if="(cell.count ?? 0) > 4" class="text-[10px] text-gray-400">+{{ (cell.count ?? 0) - 4 }}</span>
                       </span>
                     </button>
                   </template>
@@ -1372,14 +1372,14 @@ async function handleBatchAddKnownFriendGids() {
                 <div v-if="onlineCalendarSelected[item.gid]" class="mt-2 rounded-md bg-gray-50 p-2 dark:bg-gray-700/50">
                   <div class="mb-1 flex items-center justify-between gap-2">
                     <span class="text-xs font-medium text-gray-600 dark:text-gray-300">
-                      {{ onlineCalendarSelected[item.gid].y }}-{{ onlineCalendarSelected[item.gid].m + 1 }}-{{ onlineCalendarSelected[item.gid].d }} 上线记录
+                      {{ onlineCalendarSelected[item.gid]?.y }}-{{ (onlineCalendarSelected[item.gid]?.m ?? 0) + 1 }}-{{ onlineCalendarSelected[item.gid]?.d }} 上线记录
                     </span>
-                    <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, item.sessions).length }} 段</span>
+                    <span class="text-xs text-gray-400">共 {{ selectedDaySessions(item.gid, (item.sessions ?? [])).length }} 段</span>
                   </div>
-                  <div v-if="selectedDaySessions(item.gid, item.sessions).length === 0" class="text-xs text-gray-400">该日无记录</div>
+                  <div v-if="selectedDaySessions(item.gid, (item.sessions ?? [])).length === 0" class="text-xs text-gray-400">该日无记录</div>
                   <div v-else class="space-y-1">
                     <div
-                      v-for="(s, idx) in selectedDaySessions(item.gid, item.sessions)"
+                      v-for="(s, idx) in selectedDaySessions(item.gid, (item.sessions ?? []))"
                       :key="idx"
                       class="flex flex-wrap items-center gap-2 text-xs text-gray-600 dark:text-gray-300"
                     >
