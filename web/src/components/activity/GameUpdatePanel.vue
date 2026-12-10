@@ -5,7 +5,7 @@ import { newOperationId } from '@/utils/commerce-quantity'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import { useActivityStore } from '@/stores/activity'
 
-const props = defineProps<{ accountId: string }>()
+const props = defineProps<{ accountId: string, openGuardDog?: boolean }>()
 const store = useActivityStore()
 const expanded = ref(false)
 const query = ref('')
@@ -23,6 +23,9 @@ async function openDog() {
   dogSection.value?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
   await store.loadUpdate('dog', props.accountId)
 }
+watch(() => [props.openGuardDog, props.accountId] as const, ([open, account]) => {
+  if (open && account) void openDog()
+}, { immediate: true })
 const feeding = ref<{ account: string, itemId: number, name: string, quoteFingerprint: string, operationId: string } | null>(null)
 let feedingTrigger: HTMLElement | null = null
 function prepareFeeding(food: any, event: MouseEvent) {
@@ -90,7 +93,7 @@ onBeforeUnmount(() => store.cancelUpdateReads())
         <p>采集：{{ time(store.updateReads.evidence.data?.collectedAt) }}。缓存状态有时效，不代表此刻没有新奖励。</p>
         <ul v-if="store.updateReads.evidence.data">
           <li v-for="(source, key) in store.updateReads.evidence.data.sources" :key="key">
-            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 已核 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && !source.outdated ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
+            {{ labels[String(key)] || '已审入口' }}：{{ status(source.status) }} · {{ time(source.fetchedAt) }}<span v-if="String(key) === 'clientVersion' && source.status === 'ok'"> · 资料参考 {{ source.latestVersion }} / 配置 {{ source.configuredVersion }} / 连接 {{ source.currentVersion }} · {{ source.synchronized && source.currentVersion === source.latestVersion ? '已同步' : '需要核对更新' }}</span><span v-if="Number.isInteger(source.claimable)"> · 可领/可答 {{ number(source.claimable) }} 项</span>
           </li>
         </ul>
         <p class="update-muted">
@@ -108,8 +111,8 @@ onBeforeUnmount(() => store.cancelUpdateReads())
         <p>列表不含邮件正文与附件明细，刷新不会领取奖励。</p>
         <div v-for="box in [1, 2]" :key="box" class="update-row">
           <strong>{{ box === 1 ? '系统邮箱' : '玩家邮箱' }}</strong>
-          <span v-if="store.updateReads.emails.data?.boxes?.[box]?.ok">共 {{ number(store.updateReads.emails.data.boxes[box].total) }} 封 · 可领 {{ number(store.updateReads.emails.data.boxes[box].claimable) }} 封 · {{ time(store.updateReads.emails.data.boxes[box].fetchedAt) }}</span>
-          <span v-else>{{ store.updateReads.emails.data?.boxes?.[box]?.errorClass === 'claim_busy' ? '自动领奖进行中，请稍后刷新；本次数量未知' : store.updateReads.emails.data ? '本箱读取失败，数量未知' : '尚未读取' }}</span>
+          <span v-if="store.updateReads.emails.data?.boxes?.[box]?.ok">共 {{ number(store.updateReads.emails.data.boxes[box].total) }} 封 · 可领 {{ number(store.updateReads.emails.data.boxes[box].claimable) }} 封 · {{ time(store.updateReads.emails.data.boxes[box].fetchedAt) }}<template v-if="store.updateReads.emails.data.boxes[box].pending"> · {{ store.updateReads.emails.data.boxes[box].pending }} 封待核对领取回执</template></span>
+          <span v-else>{{ store.updateReads.emails.data?.boxes?.[box]?.errorClass === 'claim_busy' ? '自动领奖进行中，请稍后刷新；本次数量未知' : store.updateReads.emails.data ? '本箱读取失败，数量未知' : (store.updateReads.emails.loading ? '正在查询邮箱…' : '点击刷新邮箱') }}</span>
         </div>
       </section>
       <section ref="dogSection" aria-label="守卫犬状态与喂食">

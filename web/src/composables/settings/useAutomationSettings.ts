@@ -77,7 +77,7 @@ export function useAutomationSettings({
       fertilizer: 'normal',
     },
     autoAcceptFriendMinLevel: 0,
-    kickoutRelogin: { delayMinutes: 0, validUntil: '' },
+    kickoutRelogin: { delayMinutes: 0, validUntil: '', maxAttempts: 0 },
     fertilizerBuyOrganicCount: 10,
     fertilizerBuyOrganicThresholdHours: 10,
     fertilizerBuyNormalCount: 10,
@@ -173,6 +173,7 @@ export function useAutomationSettings({
       localAutomationSettings.value.kickoutRelogin = {
         delayMinutes: 0,
         validUntil: '',
+        maxAttempts: 0,
         ...(settings.value.kickoutRelogin || {}),
       }
       localAutomationSettings.value.fertilizerBuyOrganicCount = settings.value.fertilizerBuyOrganicCount ?? 10

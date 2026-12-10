@@ -1,3 +1,4 @@
+const { isTerminalConnectionError } = require('../runtime/connection-errors');
 
 // Persistent-session async operation tracking.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
@@ -309,6 +310,7 @@ let onDisconnectHandler = null;
 let onClientVersionUpdate = null;
 let wsErrorHandledAt = 0;
 let lastDailyRunDate = '';
+let lastDailyAttemptAt = 0;
 let friendSyncPaused = false;
 
 const workerScheduler = createScheduler('worker');
@@ -347,7 +349,7 @@ function isDailyRoutineEnabled() { return true; }
 async function runDailyRoutineStep(key, runner, getState, force = false) {
     if (pauseRemainMsNow() > 0) { lastDailyRunDate = ''; return; }
     const accountId = process.env.FARM_ACCOUNT_ID || '';
-    if (!force && isDailyRoutineDone(accountId, key)) return;
+    if (!force && key !== 'email_rewards' && isDailyRoutineDone(accountId, key)) return;
     await runner(force);
     const state = typeof getState === 'function' ? getState() : null;
     if (state && state.doneToday) markDailyRoutineDone(accountId, key);
@@ -390,6 +392,7 @@ function startDailyRoutineTimer() {
     // A paused start is still pending; the interval must catch it up after resume.
     lastDailyRunDate = pauseRemainMsNow() > 0 ? '' : getLocalDateKey();
     // 完成态按账号落盘；worker/主进程重启不再把当天已完成项目强制重查一遍。
+    lastDailyAttemptAt = Date.now();
     runDailyRoutines(false).catch(() => null);
 
     // 每 60 秒检查一次日期是否变化
@@ -1394,6 +1397,8 @@ async function startBot(config) {
 
     const { code, platform } = config;
     CONFIG.platform = platform || 'qq';
+    const { configuredClientVersion } = require('../runtime/client-runtime-version');
+    CONFIG.clientVersion = configuredClientVersion(CONFIG.platform, require('../models/store').getSystemConfig?.());
 
     await loadProto();
     log('系统', '正在连接服务器...');
@@ -1492,7 +1497,7 @@ function onKickout(info) {
     log('系统', `检测到踢下线，准备自动停止账号。原因: ${  reason}`);
     require('../services/daily-events').recordEvent(
         process.env.FARM_ACCOUNT_ID || '', 'warn', 'kickout', `被踢下线：${reason}`);
-    sendToMaster({ type: 'account_kicked', reason });
+    sendToMaster({ type: 'account_kicked', reason, code: info?.code });
     workerScheduler.setTimeoutTask('kickout_stop', 500, onTimer_kickout_stop);
 }
 
@@ -2164,9 +2169,7 @@ async function getDailyGiftOverview() {
         ? await getGrowthTaskStateLikeApp()
         : { doneToday: false, completedCount: 0, totalCount: 0, tasks: [] };
 
-    const emailState = withPersistedDone('email_rewards', getEmailDailyState
-        ? getEmailDailyState()
-        : { doneToday: false, lastCheckAt: 0 });
+    const emailState = getEmailDailyState ? getEmailDailyState() : { doneToday: false, lastCheckAt: 0 };
 
     const freeGiftState = withPersistedDone('mall_free_gifts', getFreeGiftDailyState
         ? getFreeGiftDailyState()
@@ -2493,15 +2496,15 @@ function bindWorkerNetworkEvents() {
     }
     onWsError = (wsErr) => {
         if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') return;
-        if ((Number(wsErr?.code) || 0) !== 400) return;
+        if (!isTerminalConnectionError(wsErr?.code)) return;
         const now = Date.now();
         if (now - wsErrorHandledAt < 5000) return;
         wsErrorHandledAt = now;
 
-        log('系统', '连接被拒绝，可能需要更新 Code');
+        log('系统', Number(wsErr.code) === 400 ? '连接被拒绝，可能需要更新 Code' : '登录会话初始化失败，已停止连接');
         sendToMaster({
             type: 'ws_error',
-            code: 400,
+            code: Number(wsErr.code),
             message: wsErr?.message || ''
         });
         if (isRunning) {
@@ -2546,15 +2549,29 @@ function onMysteryShopTimer() {
         scheduleMysteryShopCheck(require('../services/mystery-shop').nextAutoBuyCheckDelayMs()));
 }
 
+// 登录瞬间的瞬时错误（分享检查超时、会话尚未就绪）不能让每日奖励整日停在未领取。
+const DAILY_ROUTINE_RETRY_MS = 15 * 60 * 1000;
+const DAILY_ROUTINE_KEYS = ['email_rewards', 'daily_share', 'month_card_gift', 'mall_free_gifts', 'vip_daily_gift'];
+function hasPendingDailyRoutine(accountId) {
+    return DAILY_ROUTINE_KEYS.some(key => !isDailyRoutineDone(accountId, key));
+}
+
 // Named timer bindings are stable across business versions.
 function onTimer_daily_routine_interval() {
         if (!loginReady || pauseRemainMsNow() > 0) return;
         if (!friendSyncPaused) void require('../services/manual-commerce').runDogAutoFeeding().catch(() => null);
         const today = getLocalDateKey();
-        if (today === lastDailyRunDate) return;
+        const isNewDay = today !== lastDailyRunDate;
+        if (!isNewDay && !(lastDailyAttemptAt > 0 && Date.now() - lastDailyAttemptAt >= DAILY_ROUTINE_RETRY_MS)) return;
+        if (friendSyncPaused) return;
+        if (!isNewDay && !hasPendingDailyRoutine(process.env.FARM_ACCOUNT_ID || '')) {
+            lastDailyAttemptAt = Date.now();
+            return checkAndClaimEmails().catch(() => null);
+        }
         lastDailyRunDate = today;
+        lastDailyAttemptAt = Date.now();
         return runDailyRoutines(false)
-            .then(() => runBadOnceOnStartup(true))
+            .then(() => isNewDay ? runBadOnceOnStartup(true) : null)
             .catch(() => null);
     }
 
