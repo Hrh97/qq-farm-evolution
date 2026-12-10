@@ -1,4 +1,5 @@
 const { getItemById } = require("../config/gameConfig");
+const { bagSaleErrorStatus } = require("../services/operation-error-meta");
 const { toNum } = require("../utils/utils");
 const {
   buildShareableDailyEventLog,
@@ -204,12 +205,16 @@ function registerAdminBagRoutes({
     }
   });
 
-  app.post("/api/bag/sell", async (req, res) => {
+  async function handleSale(req, res, review) {
     const accountId = requireAccessibleAccount(req, res, getAccountIdFromRequest, canAccessAccount);
     if (!accountId)
       return;
 
     try {
+      if (review) {
+        const result = await provider.reviewBagSale(accountId, req.body);
+        return res.json({ ok: true, data: result });
+      }
       const { items } = req.body;
       if (!Array.isArray(items) || items.length === 0)
         return res.status(400).json({ ok: false, error: "缺少出售物品列表" });
@@ -218,9 +223,14 @@ function registerAdminBagRoutes({
       res.json({ ok: true, data: result });
     }
     catch (error) {
+      const status = bagSaleErrorStatus(error?.code);
+      if (status)
+        return res.status(status).json({ ok: false, code: error.code, error: error.message });
       sendProviderError(res, error);
     }
-  });
+  }
+  app.post("/api/bag/sell", (req, res) => handleSale(req, res, false));
+  app.post("/api/bag/sell/review", (req, res) => handleSale(req, res, true));
 
   app.get("/api/bag/seeds", async (req, res) => {
     const accountId = requireAccessibleAccount(req, res, getAccountIdFromRequest, canAccessAccount);

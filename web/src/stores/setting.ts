@@ -140,6 +140,7 @@ export interface SettingsState {
   bagSeedPriority: number[]
   bagSeedKnownIds: number[]
   bagSeedSkip: number[]
+  shopWhenBagSeedsSkipped: boolean
   bagSeedFallbackStrategy: string
   autoAcceptFriendMinLevel: number
   intervals: IntervalsConfig
@@ -210,6 +211,7 @@ export const useSettingStore = defineStore('setting', () => {
     bagSeedPriority: [],
     bagSeedKnownIds: [],
     bagSeedSkip: [],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     intervals: {},
@@ -248,6 +250,7 @@ export const useSettingStore = defineStore('setting', () => {
       bagSeedPriority: [],
       bagSeedKnownIds: [],
       bagSeedSkip: [],
+      shopWhenBagSeedsSkipped: false,
       bagSeedFallbackStrategy: 'level',
       autoAcceptFriendMinLevel: 0,
       intervals: {},
@@ -328,6 +331,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.bagSeedPriority = d.bagSeedPriority ?? []
         settings.value.bagSeedKnownIds = d.bagSeedKnownIds ?? []
         settings.value.bagSeedSkip = d.bagSeedSkip ?? []
+        settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? false
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
       }
     }
@@ -364,6 +368,7 @@ export const useSettingStore = defineStore('setting', () => {
         bagSeedPriority: settingsSnapshot.bagSeedPriority ?? [],
         bagSeedKnownIds: settingsSnapshot.bagSeedKnownIds ?? [],
         bagSeedSkip: settingsSnapshot.bagSeedSkip ?? [],
+        shopWhenBagSeedsSkipped: settingsSnapshot.shopWhenBagSeedsSkipped ?? false,
         bagSeedFallbackStrategy: settingsSnapshot.bagSeedFallbackStrategy ?? 'level',
         autoAcceptFriendMinLevel: settingsSnapshot.autoAcceptFriendMinLevel ?? 0,
         autoCodeRefresh: settingsSnapshot.autoCodeRefresh,

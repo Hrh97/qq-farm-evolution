@@ -4,6 +4,21 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { createGameSceneCoordinator } = require('./game-scene-coordinator');
 
+// 牧场让位判定。免打扰/待机保护期间偷菜调度不会运行，过期的 steal due
+// 只反映"本来该偷了但被暂停"，不能让牧场整夜无法进入。
+function ranchPriorityReasons({ behavior, ownQuietActive, paused, stealEnabled = true, urgent, withinMs }) {
+  const harvestDue = behavior.ownHarvestIsDue();
+  const stealDue = stealEnabled && !paused && behavior.stealIsDue();
+  return [
+    ownQuietActive && 'own_harvest_active',
+    harvestDue && 'harvest_due',
+    !harvestDue && behavior.ownHarvestIsImminent(withinMs) && 'harvest_imminent',
+    stealDue && 'steal_due',
+    stealEnabled && !paused && !stealDue && behavior.stealIsImminent(withinMs) && 'steal_imminent',
+    urgent && 'urgent',
+  ].filter(Boolean);
+}
+
 function bindRanchScene(options) {
   let scheduler;
   const account = String(process.env.FARM_ACCOUNT_ID || '');
@@ -29,10 +44,19 @@ function bindRanchScene(options) {
     },
     priority: ms => {
       const behavior = require('../utils/behavior');
-      return require('../services/own-quiet-priority').isActive()
-        || behavior.ownHarvestIsDue() || behavior.ownHarvestIsImminent(ms)
-        || behavior.stealIsDue() || behavior.stealIsImminent(ms)
-        || options.urgent?.() === true;
+      let paused = false;
+      let stealEnabled = true;
+      try {
+        // 免打扰/待机保护期间偷菜调度不会执行，过期的 steal due 不能整夜压住牧场。
+        const store = require('../models/store');
+        paused = store.getPauseRemainMs(account) > 0;
+        const automation = store.getAutomation(account);
+        stealEnabled = automation.friend && automation.friend_steal;
+      } catch { /* 读不到暂停状态时保持原有让位逻辑 */ }
+      return ranchPriorityReasons({
+        behavior, ownQuietActive: require('../services/own-quiet-priority').isActive(),
+        paused, stealEnabled, urgent: options.urgent?.() === true, withinMs: ms,
+      }).length > 0;
     },
     scheduleRecovery: (callback, delay) => {
       scheduler ||= require('../services/scheduler').createScheduler('ranch_scene');
@@ -42,4 +66,4 @@ function bindRanchScene(options) {
   });
   return coordinator;
 }
-module.exports = { bindRanchScene };
+module.exports = { bindRanchScene, ranchPriorityReasons };

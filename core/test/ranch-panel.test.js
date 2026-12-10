@@ -35,9 +35,10 @@ test.after(() => {
   }
 });
 function fixture(initialPolicy = {}) {
+  const maturities = [];
   const posts = []; let read = async () => ({ data: { ok: true, data: state() } }); let prepare; let operate; let acknowledge; let cancel;
   const api = {
-    get: async (url, config) => url.endsWith('/automation') ? { data: { ok: true, data: { policy: { ...DEFAULT_POLICY, ...initialPolicy }, targetTypes, revision: 0 } } } : read(url, config),
+    get: async (url, config) => url.endsWith('/automation') ? { data: { ok: true, data: { policy: { ...DEFAULT_POLICY, ...initialPolicy }, targetTypes, revision: 0, friendMaturities: [...maturities] } } } : read(url, config),
     post: async (url, body, config) => {
       posts.push({ url, body, config });
       if (url.endsWith('/prepare')) return prepare ? prepare() : { data: { ok: true, data: { id: 'synthetic-quote', label: '牧场生产', count: 1, costItems: [], expiresAt: Date.now() + 60000 } } };
@@ -60,7 +61,7 @@ function fixture(initialPolicy = {}) {
   const root = h.makeNode('root'); roots.push(root);
   const mount = id => h.render(h.vue.h(Panel, { accountId: id }), root);
   mount('account-a');
-  return { root, store, posts, mount, read: fn => { read = fn; }, prepare: fn => { prepare = fn; }, operate: fn => { operate = fn; }, acknowledge: fn => { acknowledge = fn; }, cancel: fn => { cancel = fn; } };
+  return { root, store, posts, mount, maturities, read: fn => { read = fn; }, prepare: fn => { prepare = fn; }, operate: fn => { operate = fn; }, acknowledge: fn => { acknowledge = fn; }, cancel: fn => { cancel = fn; } };
 }
 const button = (root, label) => h.buttonsOf(root).find(x => h.textOf(x).includes(label));
 const giftReward = { id: '80021', name: '无机罐头（1小时）', count: '5' };
@@ -68,6 +69,41 @@ const giftState = mallGift => ({ data: { ok: true, data: { ...state(), mallGift 
 const giftQuote = id => ({ data: { ok: true, data: { id, label: '领取牧场每日礼包', count: 1,
   costItems: [], expectedRewards: [giftReward], validForMs: 60000 } } });
 const giftBadge = root => h.findAll(root, node => node.props['aria-label'] === '可领取').length;
+
+test('农场和牧场倒计时使用各自的时间及成熟提示，并与当前账号同步', async () => {
+  const store = h.vue.reactive({ currentStatusReady: true, statusReceivedAt: Date.now(), status: {
+    connection: { connected: true }, status: { platform: 'qq' },
+    nextChecks: { farmRemainSec: 32, helpRemainSec: 410, stealRemainSec: 266, stealEnabled: true },
+    ranchNextChecks: { farmRemainSec: 19, helpRemainSec: 410, stealRemainSec: 83, stealTimePartial: true, stealEnabled: true },
+  } });
+  const resolve = spec => spec === 'vue' ? h.vue : spec === '@/stores/status' ? { useStatusStore: () => store }
+    : spec === '@vueuse/core' ? { useIntervalFn() {} } : undefined;
+  const card = h.compileSfcModule(path.join(h.WEB, 'src/components/CheckCountdowns.vue'), resolve);
+  assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Dashboard.vue'), 'utf8'), /<CheckCountdowns\s*\/>/);
+  assert.match(fs.readFileSync(path.join(h.WEB, 'src/views/Ranch.vue'), 'utf8'), /<CheckCountdowns ranch\s*\/>/);
+  const farm = h.makeNode('root'), ranch = h.makeNode('root'); roots.push(farm, ranch);
+  h.render(h.vue.h(card), farm); h.render(h.vue.h(card, { ranch: true }), ranch);
+  assert.match(h.textOf(farm), /农场.*00:00:32.*帮助.*00:06:50.*偷菜.*00:04:26/s);
+  assert.doesNotMatch(h.textOf(farm), /部分好友|偷产物/);
+  assert.match(h.textOf(ranch), /牧场.*00:00:19.*帮助.*00:06:50.*偷产物.*00:01:23.*部分好友成熟时刻不可见/s);
+  assert.doesNotMatch(h.textOf(ranch), /农场|偷菜|00:04:26/);
+  store.currentStatusReady = false; await h.flush();
+  for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/--:--:--/g) || []).length, 3);
+  store.currentStatusReady = true; store.status.connection.connected = false; await h.flush();
+  for (const root of [farm, ranch]) assert.equal((h.textOf(root).match(/账号未登录/g) || []).length, 3);
+  store.status.connection.connected = true; store.status.status.platform = 'wx';
+  store.status.ranchNextChecks.stealTimePartial = false;
+  store.status.ranchNextChecks.stealEnabled = false; await h.flush();
+  assert.match(h.textOf(ranch), /已关闭/); assert.doesNotMatch(h.textOf(ranch), /部分好友/);
+  assert.match(h.textOf(farm), /部分好友/);
+  Object.assign(store.status.ranchNextChecks, { farmEnabled: false, helpEnabled: false, stealEnabled: true, stealScheduled: false });
+  await h.flush();
+  assert.equal((h.textOf(ranch).match(/已关闭/g) || []).length, 2);
+  assert.match(h.textOf(ranch), /等待调度/);
+  assert.doesNotMatch(h.textOf(ranch), /部分好友/);
+  delete store.status.ranchNextChecks; await h.flush();
+  assert.equal((h.textOf(ranch).match(/--:--:--/g) || []).length, 3, 'an old worker cannot supply ranch times');
+});
 
 test('牧场首页展示服务端礼包状态，查询失败可重试且不发起领取', async () => {
   const f = fixture(); await h.flush();
@@ -251,7 +287,7 @@ test('friend ranch reads the selected account and uses the existing preview and 
   const reads = [];
   f.read(async (url, config) => {
     reads.push([url, config.headers['x-account-id'], config.params?.gid]);
-    const data = url === '/api/friends' ? [{ gid: 73, name: '测试好友' }]
+    const data = url === '/api/ranch/friends' ? { friends: [{ gid: '73', name: '测试好友' }], knownOnly: false }
       : { host: '73', name: '测试好友', stealCount: 1, cleanCount: 1 };
     return { data: { ok: true, data } };
   });
@@ -260,7 +296,7 @@ test('friend ranch reads the selected account and uses the existing preview and 
   section.props.onToggle({ currentTarget: { open: true } }); await h.flush();
   const select = h.findAll(section, node => node.props['aria-label'] === '选择好友牧场')[0];
   select.props.onChange({ target: { value: '73' } }); await h.flush();
-  assert.deepEqual(reads, [['/api/friends', 'account-a', undefined], ['/api/ranch/friend', 'account-a', '73']]);
+  assert.deepEqual(reads, [['/api/ranch/friends', 'account-a', undefined], ['/api/ranch/friend', 'account-a', '73']]);
   assert.deepEqual(f.posts.map(({ url, config }) => [url, config.headers['x-account-id']]), [
     ['/api/ranch/friend-panel/open', 'account-a'],
   ]);
@@ -412,6 +448,27 @@ test('ranch sale and friend switches are initially disabled and save as independ
   assert.equal(saved.body.sellProducts, true);
   assert.equal(saved.body.friendSteal, false);
   assert.equal(saved.body.friendClean, true);
+  assert.equal(saved.body.intervalMinutes, undefined);
+  assert.doesNotMatch(h.textOf(form), /轮巡参考间隔|轮询间隔/);
+});
+
+test('refreshing observed friend production times preserves an unsaved ranch policy', async () => {
+  const f = fixture({ friendSteal: true });
+  await h.flush();
+  assert.match(h.textOf(f.root), /尚未观察到/);
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const option = h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === '自动帮好友清理牧场')[0];
+  h.findAll(option, node => node.tag === 'input')[0].props['onUpdate:modelValue'](true);
+  const at = Date.parse('2026-12-10T12:00:00Z');
+  f.maturities.push({ gid: '74', name: '牧友甲', at });
+  h.click(button(f.root, '刷新复查时间'));
+  await h.flush();
+  assert.ok(h.textOf(f.root).includes('牧友甲'));
+  assert.ok(h.textOf(f.root).includes(new Date(at).toLocaleString()));
+  assert.equal(f.posts.length, 0);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  assert.equal(f.posts.at(-1).body.friendClean, true);
 });
 
 test('real ranch panel prepares then confirms once; free and paid automation preferences save for selected account', async () => {
@@ -1348,4 +1405,23 @@ test('牧场批量出售和推荐补草从同页打开确认，确认前均不�
   h.click(button(f.root, '补草 10 份')); await h.flush();
   assert.deepEqual(f.posts.at(-1).body, { action: 'addGrass', input: { facilityId: '22', count: 10 } });
   assert.equal(f.posts.filter(post => post.url.endsWith('/operate')).length, 0);
+});
+
+test('the mounted ranch panel counts all returned friends, distinguishes unknown entries and updates from friend detail', async () => {
+  const f = fixture(); await h.flush();
+  const friends = Array.from({length: 149}, (_, i) => ({gid: String(9007199254740993n + BigInt(i)),
+    name: '测试好友' + i, ...(i !== 10 && {ranchSummary: { canSteal: [0,55,148].includes(i), canHelp: [4,7,88,91,130].includes(i) }})}));
+  f.read(async (url, config) => ({data: {ok: true, data: url === '/api/ranch/friends' ? {friends,knownOnly:true} :
+    {host: config.params.gid, name: '测试好友10', stealCount:1, cleanCount:1}}}));
+  const section = h.findAll(f.root, node => node.tag === 'details'
+    && h.findAll(node, child => child.tag === 'summary' && h.textOf(child).trim() === '好友牧场').length)[0];
+  await section.props.onToggle({currentTarget:{open:true}}); await h.flush();
+  const select = h.findAll(section, node => node.props['aria-label'] === '选择好友牧场')[0];
+  assert.equal(h.findAll(select, node => node.tag === 'option').length,150);
+  assert.match(h.textOf(section), /已读取 149 名已知好友/);
+  assert.match(h.textOf(section), /已确认可偷 3 人 · 可清理 5 人/);
+  assert.match(h.textOf(section), /另有 1 人的牧场状态待核实/);
+  select.props.onChange({target:{value:friends[10].gid}}); await h.flush();
+  assert.match(h.textOf(section), /已确认可偷 4 人 · 可清理 6 人/);
+  assert.doesNotMatch(h.textOf(section), /状态待核实/);
 });

@@ -33,7 +33,7 @@ function createHarness(name) {
   };
   class Socket extends EventEmitter {
     static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
-    constructor(_url, options) { super(); this.options = options; this.readyState = Socket.OPEN; sockets.push(this); metrics.websocketConstructions++; }
+    constructor(url, options) { super(); this.url = url; this.options = options; this.readyState = Socket.OPEN; sockets.push(this); metrics.websocketConstructions++; }
     send(bytes) {
       const frame = JSON.parse(Buffer.from(bytes).toString('utf8'));
       const row = { atMs: now - baseNow, method: frame.meta.method_name, sequence: frame.meta.client_seq, readyState: this.readyState };
@@ -45,10 +45,20 @@ function createHarness(name) {
     close() { metrics.closeCalls++; this.readyState = Socket.CLOSING; }
     terminate() { metrics.terminateCalls++; this.readyState = Socket.CLOSED; }
   }
+  const protoCalls = [];
+  const record = (name, value) => { protoCalls.push({ name, value }); return value; };
+  const jsonEncode = value => ({ finish: () => Buffer.from(JSON.stringify(value)) });
+  // Reply stubs receive the already-parsed fixture body.
+  const jsonDecode = value => (value && typeof value === 'object' ? value : JSON.parse(Buffer.from(value).toString('utf8')));
   const proto = {
     GateMessage: { create: value => value, encode: value => ({ finish: () => Buffer.from(JSON.stringify(value)) }), decode: value => JSON.parse(Buffer.from(value).toString('utf8')) },
-    LoginRequest: { create: value => value, encode: value => ({ finish: () => Buffer.from(JSON.stringify(value)) }) },
-    HeartbeatRequest: { create: value => value, encode: value => ({ finish: () => Buffer.from(JSON.stringify(value)) }) },
+    LoginRequest: { create: value => record('LoginRequest', value), encode: jsonEncode },
+    LoginReply: { decode: jsonDecode },
+    PlayerLoginRequest: { create: value => record('PlayerLoginRequest', value), encode: jsonEncode },
+    PlayerLoginReply: { decode: jsonDecode },
+    PlayerSceneLoginRequest: { create: value => record('PlayerSceneLoginRequest', value), encode: jsonEncode },
+    PlayerSceneLoginReply: { decode: jsonDecode },
+    HeartbeatRequest: { create: value => record('HeartbeatRequest', value), encode: jsonEncode },
     HeartbeatReply: { decode: () => ({}) },
   };
   const config = { heartbeatInterval: 25000, clientVersion: '1.0.0_20261023', serverUrl: 'wss://synthetic.invalid', platform: 'wx', os: 'synthetic' };
@@ -79,13 +89,13 @@ function createHarness(name) {
     '../runtime/client-runtime-version': require('../src/runtime/client-runtime-version'),
     '../runtime/ranch-scene-binding': require('../src/runtime/ranch-scene-binding'),
     'node:perf_hooks': { performance: { now: () => now - baseNow } }, 'node:buffer': { Buffer }, 'node:events': EventEmitter, 'node:process': localProcess, ws: Socket,
-    '../config/config': { CONFIG: config }, '../services/ace-service': { AceService: class { constructor() { throw new Error('Unexpected ACE initialization'); } } },
+    '../config/config': { CONFIG: config }, '../services/ace-service': { AceService: class { start() {} stop() {} } },
     '../services/scheduler': { createScheduler: namespace => { assert.equal(namespace, 'network'); return scheduler; } },
     '../services/status': { updateStatusFromLogin() {}, updateStatusGold() {}, updateStatusLevel() {} },
     '../services/stats': { recordOperation() {}, recordTongQiGift() {}, getTongQiGiftCount: () => 0 },
     './proto': { types: proto }, './utils': { toLong: Number, toNum: Number, syncServerTime() {}, log: (...args) => writeLog('info', ...args), logWarn: (...args) => writeLog('warn', ...args) },
     './crypto-wasm': cryptoWasm, './gateway-token': { createGatewayToken: () => 'SYNTHETIC_ONLY' },
-    './tsdk-runtime': { TsdkRuntime: class { async init() { if (runtimeInit) await runtimeInit.promise; } destroy() {} } },
+    './tsdk-runtime': { TsdkRuntime: class { async init() { if (runtimeInit) await runtimeInit.promise; this.ready = true; } destroy() {} } },
     '../services/request-governor': governor, '../models/store': store, '../runtime/own-quiet-wire': { install: () => ({ active: false }) },
     '../services/own-quiet-priority': { isActive: () => ownHarvestActive },
   };
@@ -118,14 +128,14 @@ function createHarness(name) {
     }
     now = target; await later();
   }
-  function respond(frame, code = 0) {
+  function respond(frame, code = 0, replyBody = {}) {
     const response = { meta: { message_type: 2, client_seq: frame.meta.client_seq, error_code: code,
-      service_name: frame.meta.service_name, method_name: frame.meta.method_name, error_message: code ? 'SYNTHETIC_SERVER_ERROR' : '' }, body: {} };
+      service_name: frame.meta.service_name, method_name: frame.meta.method_name, error_message: code ? 'SYNTHETIC_SERVER_ERROR' : '' }, body: replyBody };
     metrics[code ? 'errorRpcReplies' : 'successfulRpcReplies']++;
     vm.runInContext('handleMessage(fixtureReply)', Object.assign(context, { fixtureReply: Buffer.from(JSON.stringify(response)) }));
   }
   async function stop() { network.stopNetwork('Synthetic fixture cleanup'); await later(); assert.equal(state().pending, 0); if (state().active !== null) assert.equal(state().active, 0); assert.equal(timers.size, 0); }
-  return { name, network, governor, socket, config, transmissions, attempts, events, logs, metrics, state, at, respond, stop,
+  return { name, network, governor, socket, config, transmissions, attempts, events, logs, metrics, state, at, respond, stop, protoCalls,
     advanceOnly(ms) { assert.ok(baseNow + ms >= now); now = baseNow + ms; }, jumpWall(ms) { wallOffset += ms; }, setEncrypt(fn) { cryptoWasm.encryptBuffer = fn; }, setPauseReader(fn) { store.getWirePauseRemainMs = fn; }, blockRuntimeInit() { let release; const promise = new Promise(resolve => { release = resolve; }); runtimeInit = { promise, release }; }, releaseRuntimeInit() { runtimeInit.release(); }, run(expression) { return vm.runInContext(expression, context); }, getSockets: () => sockets, setReplies(fn) { replyPolicy = fn; }, setPause(ms) { pauseMs = ms; },
     blockEncoding() { let release; const promise = new Promise(resolve => { release = resolve; }); blockedEncoding = { promise, release }; },
     async releaseEncoding() { const block = blockedEncoding; blockedEncoding = null; block.release(); await later(); },
@@ -482,4 +492,86 @@ test('an inbound blackhole after a healthy heartbeat reproduces50/75/100s withou
   const warnings = h.logs.filter(row => row.message.includes('miss='));
   assert.deepEqual(warnings.map(row => row.message.match(/\((\d+)s/)[1]), ['50', '75', '100']);
   assert.equal(h.events.filter(row => row.code === 'heartbeat_timeout').length, 1);
+}));
+
+async function settle(predicate) { for (let i = 0; i < 100 && !predicate(); i++) await new Promise(resolve => setImmediate(resolve)); }
+
+test('client 1.15+ logs in with PlayerLogin and enters the farm scene before business', () => fixture(async h => {
+  h.config.clientVersion = '1.18.0.6_20261201';
+  h.setReplies(frame => {
+    if (frame.meta.method_name === 'PlayerLogin') {
+      return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 }, time_now_millis: baseNow });
+    }
+    if (frame.meta.method_name === 'PlayerSceneLogin') {
+      return h.respond(frame, 0, { global_scene_id: 1, server_time: Math.floor(baseNow / 1000) });
+    }
+    return h.respond(frame);
+  });
+  await h.run('sendLogin(() => {})');
+  // sendMsg 的登录回包在回调里继续推进，等场景登录完成后才能结束 fixture。
+  await settle(() => h.logs.some(row => /农场场景登录完成|农场场景登录失败/.test(row.message)));
+  assert.deepEqual(h.transmissions.slice(0, 2).map(row => row.method), ['PlayerLogin', 'PlayerSceneLogin']);
+  const login = h.protoCalls.find(call => call.name === 'PlayerLoginRequest').value;
+  assert.equal(login.game_scene_id, 1);
+  // 微信独立 Code 不携带入口场景，渠道标记保持微信小游戏。
+  assert.equal(login.scene_id, undefined);
+  assert.equal(login.report_data.minigame_channel, 'other');
+  assert.equal(login.device_info.client_version, '1.18.0.6_20261201');
+  const scene = h.protoCalls.find(call => call.name === 'PlayerSceneLoginRequest').value;
+  assert.equal(scene.global_scene_id, 1);
+  assert.ok(h.logs.some(row => /农场场景登录完成/.test(row.message)), 'scene login is confirmed before business');
+  assert.ok(h.logs.some(row => /登录成功: fixture/.test(row.message)));
+}));
+
+test('client below 1.15 keeps the legacy Login layout and never sends a scene login', () => fixture(async h => {
+  h.config.clientVersion = '1.14.0.1_20260101';
+  h.setReplies(frame => (frame.meta.method_name === 'Login'
+    ? h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 } })
+    : h.respond(frame)));
+  await h.run('sendLogin(() => {})');
+  await settle(() => h.logs.some(row => /登录成功: fixture/.test(row.message)));
+  assert.equal(h.transmissions[0].method, 'Login');
+  assert.ok(!h.transmissions.some(row => row.method === 'PlayerSceneLogin'));
+  assert.equal(h.protoCalls.find(call => call.name === 'LoginRequest').value.scene_id, '1256');
+}));
+
+test('a failed scene login is reported without losing the authenticated connection', () => fixture(async h => {
+  h.config.clientVersion = '1.18.0.6_20261201';
+  h.setReplies(frame => {
+    if (frame.meta.method_name === 'PlayerLogin') {
+      return h.respond(frame, 0, { basic: { gid: 42, name: 'fixture', level: 10 } });
+    }
+    if (frame.meta.method_name === 'PlayerSceneLogin') return h.respond(frame, 10001);
+    return h.respond(frame);
+  });
+  await h.run('sendLogin(() => {})');
+  await settle(() => h.logs.some(row => /农场场景登录失败/.test(row.message)));
+  assert.ok(h.logs.some(row => /农场场景登录失败/.test(row.message)));
+  assert.ok(h.transmissions.some(row => row.method === 'PlayerSceneLogin'));
+}));
+
+test('QQ reuses the upgraded build in the socket URL, PlayerLogin and heartbeat with a custom device', () => fixture(async h => {
+  const { configuredClientVersion } = require('../src/runtime/client-runtime-version');
+  h.config.platform = 'qq';
+  h.config.tsdkAceEnabled = true;
+  h.config.clientVersion = configuredClientVersion('qq', { platform: 'qq', clientVersion: '1.17.0.4_20261117' });
+  const build = '1.18.0.6_20261201';
+  h.setDeviceProtocol({ enabled: true, deviceBrand: 'fixture', deviceModel: 'fixture' });
+  h.network.connect('SYNTHETIC_ONLY', () => {});
+  const socket = h.getSockets().at(-1);
+  const url = new URL(socket.url);
+  assert.equal(url.searchParams.get('platform'), 'qq');
+  assert.equal(url.searchParams.get('ver'), build);
+  h.setReplies(frame => h.respond(frame, 0, frame.meta.method_name === 'PlayerLogin'
+    ? { basic: { gid: 42, name: 'fixture', level: 10 }, version_info: { version_recommend: '1.17.0.4_20261117' } }
+    : { global_scene_id: 1 }));
+  socket.emit('open');
+  await settle(() => h.logs.some(row => /农场场景登录完成/.test(row.message)));
+  assert.deepEqual(h.transmissions.slice(0, 2).map(row => row.method), ['PlayerLogin', 'PlayerSceneLogin']);
+  const login = h.protoCalls.find(call => call.name === 'PlayerLoginRequest').value;
+  assert.equal(login.device_info.client_version, build);
+  assert.equal(login.device_info.sys_hardware, 'fixture fixture');
+  assert.equal(login.report_data.minigame_channel, 'other-qq');
+  await h.at(25000);
+  assert.equal(h.protoCalls.find(call => call.name === 'HeartbeatRequest').value.client_version, build);
 }));

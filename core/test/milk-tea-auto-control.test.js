@@ -42,7 +42,7 @@ test('current unified caller ignores every retired activity flag while preservin
     getAutomation: () => auto, ownHarvestDueAt: () => 0, nextScheduledStealAt: () => now + 600000,
     nextFarmRunAt: now + 600000, nextHelpRunAt: now + 600000, nextActivityRewardsAt: () => now,
     nextStealRunAt: now + 600000,
-    stealIsImminent: () => false, stealIsDue: () => false, markStealDueAt() {}, STEAL_IDLE_MS: 86400000,
+    stealIsImminent: () => false, stealIsDue: () => false, markStealDueAt() {}, STEAL_REDISCOVERY_MAX_MS: 480000,
     ownHarvestIsDue: () => false, ownHarvestIsImminent: () => false, OWN_HARVEST_RESERVE_MS: 10000,
     // 真实 runAutomaticMilkTea 依赖注入的真实仓库背包读取在沙箱内的占位（原断言不变）
     getBag: async () => ({}), getBagItems: () => [],
@@ -51,7 +51,8 @@ test('current unified caller ignores every retired activity flag while preservin
       return { runAutomaticMilkTea: async deps => { assert.equal(deps.canRun(), true); calls++; } };
     },
   };
-  vm.createContext(sandbox); vm.runInContext(source.slice(start, end + 2), sandbox);
+  const clocks = source.slice(source.indexOf('function helpExperienceCapped('), source.indexOf('function nextCheckStatus('));
+  vm.createContext(sandbox); vm.runInContext(clocks + '\n' + source.slice(start, end + 2), sandbox);
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);
   auto.task = true; auto.milk_tea_auto_rewards = false;
   await sandbox.runUnifiedTick(); assert.equal(calls, 0);
@@ -236,30 +237,26 @@ test('current common catalog rejects missing source metadata and preserves the l
   assert.match(fixture.store.updateReads.catalog.error, /目录状态不完整/);
 });
 
-test('current ranch timer preserves standing automation and starts no retired Muge agent', async () => {
+test('warm startup retires the old ranch interval and preserves sweet potato automation', async () => {
   const code = source();
   const start = code.indexOf('function canRunRanchAutomation()');
   const end = code.indexOf('\n}', code.indexOf('function startRanchAutomationTimer()', start));
   assert.ok(start >= 0 && end > start);
-  const timers = new Map();
-  const calls = [];
+  const timers = new Map([['ranch_automation', () => assert.fail()]]);
   let admit;
   const sandbox = {
     isRunning: true, loginReady: true, friendSyncPaused: false,
     pauseRemainMsNow: () => 0,
-    workerScheduler: { has: name => timers.has(name), setIntervalTask: (name, _interval, callback) => timers.set(name, callback) },
+    workerScheduler: { clear: name => timers.delete(name), has: name => timers.has(name), setIntervalTask: (name, _interval, callback) => timers.set(name, callback) },
     require: spec => {
       assert.equal(spec, '../services/ranch-service');
-      return { bindRanchAutomation: allowed => { admit = allowed; }, runRanchAutomation: async () => { calls.push('ranch'); } };
+      return { bindRanchAutomation: allowed => { admit = allowed; } };
     },
   };
   vm.runInNewContext(code.slice(start, end + 2), sandbox);
   sandbox.startRanchAutomationTimer();
-  assert.deepEqual([...timers.keys()], ['ranch_automation', 'sweet_potato_automation']);
+  assert.deepEqual([...timers.keys()], ['sweet_potato_automation']);
   assert.equal(admit(), true);
-  await timers.get('ranch_automation')();
   sandbox.friendSyncPaused = true;
   assert.equal(admit(), false);
-  await timers.get('ranch_automation')();
-  assert.deepEqual(calls, ['ranch']);
 });

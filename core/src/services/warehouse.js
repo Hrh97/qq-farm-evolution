@@ -654,7 +654,7 @@ async function getBagDetail() {
     const count = toNum(item.count);
     const uid = toNum(item.uid);
     const countDec = String(item.count ?? '');
-    const uidDec = String(item.uid ?? '');
+    const uidDec = String(item.uid ?? 0);
     if (id <= 0 || count <= 0) continue;
     originalItems.push({ id, count, uid, countDec, uidDec, mutantTypes: (item.mutant_types || []).map(String), locked: item.locked === true || item.is_locked === true });
   }
@@ -732,11 +732,14 @@ async function getBagDetail() {
     }
   }
 
-  const { bagItemQuote, quoteFingerprint } = require('./manual-commerce');
+  const { bagItemQuote, quoteFingerprint, bagSalePanelState, saleHolds } = require('./manual-commerce');
+  const journal = bagSalePanelState();
   for (const item of merged.values()) {
-    const quote = bagItemQuote(item.id, originalItems);
+    const quote = bagItemQuote(item.id, originalItems, journal.saleReviews?.[item.id]);
+    const holds = saleHolds(item.id, journal);
+    if (holds.length) item.saleHolds = holds;
     item.saleQuoteFingerprint = quoteFingerprint(quote);
-    item.sellable = quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
+    item.sellable = !journal.unavailable && quote.sellable && quote.price !== '' && quote.priceId > 0 && BigInt(quote.price) > 0n;
   }
 
   // 计算容器时间显示
@@ -833,6 +836,12 @@ async function runAutomaticFruitSale(sale, scope) {
   const observedTargets = Array.isArray(bag?.item_bag?.items)
     ? new Set([...targetCounts.keys()].map(key => `bag:${key}`)) : null;
   const batches = sale.plan(fruits.filter(row => targetCounts.get(row.key) === 1), lockedTargets, observedTargets, SELL_BATCH_SIZE);
+  if (fruits.length && !batches.length) {
+    log('仓库', '本轮没有可提交的果实，请在背包查看锁定状态或核对出售记录', {
+      module: 'warehouse', event: 'sell_done', result: 'skipped',
+    });
+    return;
+  }
   if (fruits.length === 0) {
     log('仓库', '无果实可出售');
     return;

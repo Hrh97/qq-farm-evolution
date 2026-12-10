@@ -3,6 +3,7 @@ const process = require('node:process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { configuredClientVersion } = require('../runtime/client-runtime-version');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
@@ -439,6 +440,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     bagSeedPriority: [],
     bagSeedKnownIds: [],
     bagSeedSkip: [],
+    shopWhenBagSeedsSkipped: false,
     bagSeedFallbackStrategy: 'level',
     autoAcceptFriendMinLevel: 0,
     goldenBugKeepCount: 0,
@@ -692,7 +694,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         preferredSeedId: Math.max(0, Number.parseInt(config.preferredSeedId, 10) || 0),
         prioritize2x2Crops: config.prioritize2x2Crops === true,
         plantBlacklist: plantBlacklist.map(Number).filter(n => Number.isFinite(n) && n > 0),
-        stealDelaySeconds: Math.max(0, Math.min(60, Number(config.stealDelaySeconds) || 1)),
+        stealDelaySeconds: normalizeStealDelay(config.stealDelaySeconds),
         plantOrderRandom: !!config.plantOrderRandom,
         plantDelaySeconds: Math.max(0, Math.min(60, Number(config.plantDelaySeconds) || 2)),
         fertilizerBuyOrganicCount: Math.max(0, Math.min(999, Number(config.fertilizerBuyOrganicCount) || 1)),
@@ -706,6 +708,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         bagSeedPriority: normalizeBagSeedPriority(config.bagSeedPriority),
         bagSeedKnownIds: normalizeBagSeedPriority(config.bagSeedKnownIds),
         bagSeedSkip: normalizeBagSeedPriority(config.bagSeedSkip),
+        shopWhenBagSeedsSkipped: config.shopWhenBagSeedsSkipped === true,
         bagSeedFallbackStrategy: normalizeBagSeedFallbackStrategy(config.bagSeedFallbackStrategy)
     };
 }
@@ -879,7 +882,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
 
     // 偷菜延迟
     if (input.stealDelaySeconds !== undefined && input.stealDelaySeconds !== null) {
-        cfg.stealDelaySeconds = Math.max(0, Math.min(60, Number.parseInt(input.stealDelaySeconds, 10) || 1));
+        cfg.stealDelaySeconds = normalizeStealDelay(input.stealDelaySeconds);
     }
 
     // 种植顺序随机
@@ -927,6 +930,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.bagSeedKnownIds !== undefined && input.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(input.bagSeedKnownIds);
     }
+    if (typeof input.shopWhenBagSeedsSkipped === 'boolean') cfg.shopWhenBagSeedsSkipped = input.shopWhenBagSeedsSkipped;
     if (input.bagSeedSkip !== undefined && input.bagSeedSkip !== null) {
         cfg.bagSeedSkip = normalizeBagSeedPriority(input.bagSeedSkip);
     }
@@ -971,6 +975,7 @@ function pickDefaultPlanConfig(raw) {
         autoAcceptFriendMinLevel: cfg.autoAcceptFriendMinLevel,
         bagSeedPriority: [...cfg.bagSeedPriority],
         bagSeedSkip: [...cfg.bagSeedSkip],
+        shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,
         bagSeedFallbackStrategy: cfg.bagSeedFallbackStrategy
     };
 }
@@ -1113,7 +1118,7 @@ function loadGlobalConfig() {
         if (data.systemConfig && typeof data.systemConfig === 'object') {
             globalConfig.systemConfig = {
                 serverUrl: String(data.systemConfig.serverUrl || '').trim(),
-                clientVersion: String(data.systemConfig.clientVersion || '').trim(),
+                clientVersion: configuredClientVersion(data.systemConfig.platform || 'qq', data.systemConfig),
                 platform: String(data.systemConfig.platform || 'qq').trim(),
                 os: String(data.systemConfig.os || 'iOS').trim()
             };
@@ -1342,7 +1347,7 @@ function getConfigSnapshot(accountId) {
         watchlistResetMeta: cloneWatchlistResetMeta(cfg.watchlistResetMeta),
         autoBadFriendGids: [...cfg.autoBadFriendGids || []],
         plantBlacklist: [...cfg.plantBlacklist || []],
-        stealDelaySeconds: Math.max(0, Math.min(60, Number(cfg.stealDelaySeconds) || 1)),
+        stealDelaySeconds: normalizeStealDelay(cfg.stealDelaySeconds),
         plantOrderRandom: !!cfg.plantOrderRandom,
         plantDelaySeconds: Math.max(0, Math.min(60, Number(cfg.plantDelaySeconds) || 2)),
         fertilizerBuyOrganicCount: Math.max(0, Math.min(999, Number(cfg.fertilizerBuyOrganicCount) || 1)),
@@ -1354,6 +1359,7 @@ function getConfigSnapshot(accountId) {
         goldenBugRoundLimit: Math.max(1, Math.min(100, Number(cfg.goldenBugRoundLimit) || 24)),
         bagSeedKnownIds: [...cfg.bagSeedKnownIds || []],
         bagSeedSkip: [...cfg.bagSeedSkip || []],
+        shopWhenBagSeedsSkipped: cfg.shopWhenBagSeedsSkipped === true,
         ui
     };
 }
@@ -1444,7 +1450,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
         cfg.plantBlacklist = patch.plantBlacklist.map(Number).filter(n => Number.isFinite(n) && n > 0);
     }
     if (patch.stealDelaySeconds !== undefined && patch.stealDelaySeconds !== null) {
-        cfg.stealDelaySeconds = Math.max(0, Math.min(60, Number(patch.stealDelaySeconds) || 1));
+        cfg.stealDelaySeconds = normalizeStealDelay(patch.stealDelaySeconds);
     }
     if (patch.plantOrderRandom !== undefined && patch.plantOrderRandom !== null) {
         cfg.plantOrderRandom = !!patch.plantOrderRandom;
@@ -1482,6 +1488,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.bagSeedKnownIds !== undefined && patch.bagSeedKnownIds !== null) {
         cfg.bagSeedKnownIds = normalizeBagSeedPriority(patch.bagSeedKnownIds);
     }
+    if (typeof patch.shopWhenBagSeedsSkipped === 'boolean') cfg.shopWhenBagSeedsSkipped = patch.shopWhenBagSeedsSkipped;
     if (patch.bagSeedSkip !== undefined && patch.bagSeedSkip !== null) {
         cfg.bagSeedSkip = normalizeBagSeedPriority(patch.bagSeedSkip);
     }
@@ -1609,6 +1616,10 @@ function getBagSeedPriority(accountId) {
 
 function getBagSeedSkip(accountId) {
     return [...getAccountConfigSnapshot(accountId).bagSeedSkip || []];
+}
+
+function getShopWhenBagSeedsSkipped(accountId) {
+    return getAccountConfigSnapshot(accountId).shopWhenBagSeedsSkipped === true;
 }
 
 function getBagSeedFallbackStrategy(accountId) {
@@ -1798,8 +1809,14 @@ function setAutoBadFriendGids(accountId, gids) {
     return [...cfg.autoBadFriendGids];
 }
 
+function normalizeStealDelay(value) {
+    if (value == null || value === '') return 1;
+    const seconds = Math.trunc(Number(value));
+    return Number.isSafeInteger(seconds) ? Math.max(0, seconds) : 1;
+}
+
 function getStealDelaySeconds(accountId) {
-    return Math.max(0, Math.min(60, Number(getAccountConfigSnapshot(accountId).stealDelaySeconds) || 1));
+    return normalizeStealDelay(getAccountConfigSnapshot(accountId).stealDelaySeconds);
 }
 
 function getPlantOrderRandom(accountId) {
@@ -2270,7 +2287,7 @@ function setSystemConfig(config) {
     if (!config || typeof config !== 'object') return null;
     globalConfig.systemConfig = {
         serverUrl: String(config.serverUrl || '').trim(),
-        clientVersion: String(config.clientVersion || '').trim(),
+        clientVersion: configuredClientVersion(config.platform || 'qq', config),
         platform: String(config.platform || 'qq').trim(),
         os: String(config.os || 'iOS').trim()
     };
@@ -2528,6 +2545,7 @@ module.exports = {
     saveFriendBadRetryDate,
     getBagSeedPriority,
     getBagSeedSkip,
+    getShopWhenBagSeedsSkipped,
     getBagSeedFallbackStrategy,
     getIntervals,
     getFriendQuietHours,

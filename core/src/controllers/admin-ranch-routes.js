@@ -2,6 +2,11 @@ const { getAuthorizedAccountId, requireConnectedAccount } = require('./admin-act
 const { ranchDay } = require('../services/ranch-model');
 const RANCH_VIEWS = ['animals', 'overview', 'shop', 'tasks', 'mallGift'];
 const RANCH_SHOPS = ['5', '6'];
+// 这些失败发生在发送前的本地闸门（农场收获优先、请求预算、场景占用/恢复中），
+// 没有上游读。面板按 5s 重试时若复用 60s 片段缓存，会一直返回同一条错误，
+// 牧场页表现为"不能用"——因此它们只返回本次结果，不进入负缓存。
+const TRANSIENT_READ_CODES = new Set(['RANCH_FARM_PRIORITY', 'RANCH_BUDGET_BUSY', 'RANCH_BUSY',
+  'RANCH_FARM_BUSY', 'RANCH_SCENE_RECOVERING']);
 const validQuoteId = id => typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id);
 
 function registerAdminRanchRoutes(context) {
@@ -42,16 +47,16 @@ function registerAdminRanchRoutes(context) {
     try { return respond(res, await provider.setRanchAutomation(id, req.body)); }
     catch (error) { return sendProviderError(res, error); }
   });
-  app.get('/api/ranch/friend', async (req, res) => {
+  async function readFriends(req, res, list) {
     const id = await account(req, res); if (!id) return;
     const gid = req.query?.gid;
-    if (typeof gid !== 'string' || !/^[1-9]\d{0,18}$/.test(gid) || BigInt(gid) > (1n << 63n) - 1n)
+    if (!list && (typeof gid !== 'string' || !/^[1-9]\d{0,18}$/.test(gid) || BigInt(gid) > (1n << 63n) - 1n))
       return res.status(400).json({ ok: false, error: '好友账号无效' });
     if (!stillAuthorized(req, id)) return denyAccess(res);
     const scope = readScope(id);
     if (!scope) return unavailable(res);
     try {
-      const result = await provider.getRanchFriend(id, gid);
+      const result = list ? await provider.getRanchFriends(id) : await provider.getRanchFriend(id, gid);
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (readScope(id) !== scope) return unavailable(res);
       return respond(res, result);
@@ -60,7 +65,9 @@ function registerAdminRanchRoutes(context) {
       if (readScope(id) !== scope) return unavailable(res);
       return sendProviderError(res, error);
     }
-  });
+  }
+  app.get('/api/ranch/friend', (req, res) => readFriends(req, res, false));
+  app.get('/api/ranch/friends', (req, res) => readFriends(req, res, true));
   app.post('/api/ranch/friend-panel/open', async (req, res) => {
     const id = await account(req, res); if (!id) return;
     if (!stillAuthorized(req, id)) return denyAccess(res);
@@ -133,6 +140,7 @@ function registerAdminRanchRoutes(context) {
         try { return await provider.getRanchState(id, view, shop); }
         finally { currentScope(); }
       });
+      if (result.value?.ok === false && TRANSIENT_READ_CODES.has(result.value.code)) activityReader.clear(key);
       if (!stillAuthorized(req, id)) return denyAccess(res);
       if (!currentScope()) return unavailable(res);
       if (!currentGiftDay()) return giftDayChanged();

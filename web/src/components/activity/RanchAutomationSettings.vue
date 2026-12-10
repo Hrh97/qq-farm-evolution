@@ -5,7 +5,10 @@ import BaseButton from '@/components/ui/BaseButton.vue'
 const props = defineProps<{ automation: any, state: any, shops: Record<string, any>, loading: boolean, optionsError: string, saving: boolean, policyError: string }>()
 const emit = defineEmits<{ save: [policy: Record<string, any>], retryPolicy: [], load: [shopId: string, force?: boolean] }>()
 const draft = ref<Record<string, any>>({})
-watch(() => props.automation, (value) => {
+// 上游改为按 revision 监听，避免每次刷新都重置用户正在编辑的草稿；
+// 本地「自动升级设施」开关需要额外带上 facilityUpgrade 布尔归一化。
+watch(() => props.automation?.revision, () => {
+  const value = props.automation
   draft.value = value ? { ...value.policy, smartFeed: value.policy.smartFeed === true, mallGift: value.policy.mallGift === true, facilityUpgrade: value.policy.facilityUpgrade === true } : {}
 }, { immediate: true })
 const opened = ref(false)
@@ -121,14 +124,9 @@ const routineActions = [
           <input v-model="draft.enabled" class="automation-switch" type="checkbox" role="switch">
           <span>启用牧场自动化</span>
         </label>
-        <label class="automation-interval">
-          <span>整轮巡检间隔</span>
-          <input v-model.number="draft.intervalMinutes" type="number" min="2" max="60" required>
-          <span class="automation-unit">分钟</span>
-        </label>
       </div>
       <p class="automation-note">
-        自家项目轮流巡检。项目较多或请求预算不足时，实际轮巡时间会延长。
+        自家牧场跟随农场的随机巡查。动物生产、成熟或牧草即将耗尽时，「牧场」会提前到点检查。
       </p>
 
       <div class="automation-cards">
@@ -250,8 +248,20 @@ const routineActions = [
           收获后优先出售未锁定、售价已确认的产物，并为进行中的鸡蛋任务留出需要的数量。
         </p>
         <p v-if="draft.friendSteal || draft.friendClean" class="automation-note">
-          好友牧场单独计时，每轮巡查一位好友并执行已开启的操作。沿用好友黑名单和静默时段。
+          好友清理与农场共用「帮助」时段。「偷产物」根据好友动物的生产时间和货架采摘延迟独立安排。成熟时间不可见时，牧场会随机择时分批探访。两项都遵守好友黑名单和静默时段。
         </p>
+        <details v-if="draft.friendSteal" class="automation-note">
+          <summary>好友产物复查时间（{{ automation.friendMaturities?.length || 0 }}）</summary>
+          <div v-for="row in automation.friendMaturities" :key="row.gid">
+            {{ row.name }} · {{ new Date(row.at).toLocaleString() }}
+          </div>
+          <p v-if="!automation.friendMaturities?.length">
+            尚未观察到可定时复查的产物。
+          </p>
+          <BaseButton type="button" size="sm" variant="text" :disabled="saving" @click="emit('retryPolicy')">
+            刷新复查时间
+          </BaseButton>
+        </details>
       </fieldset>
 
       <div class="automation-rule-list">
@@ -466,17 +476,12 @@ details[open] > summary .automation-chevron {
   border-radius: 12px;
   background: var(--surface-1, #fff);
 }
-.automation-interval,
 .automation-control {
   display: flex;
   min-height: 44px;
   align-items: center;
   gap: 9px;
 }
-.automation-interval input {
-  width: 66px;
-}
-.automation-unit,
 .automation-note {
   color: var(--automation-muted);
 }
