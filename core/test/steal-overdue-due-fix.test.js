@@ -12,16 +12,26 @@ const path = require('node:path');
 const workerSrc = fs.readFileSync(path.join(__dirname, '../src/core/worker.js'), 'utf8');
 
 test('armStealWake overdue branch marks due at the future retry time, not the stale past due', () => {
-  // 抓 armStealWake 的过期分支（含 stealOverdueBackoffMs 调用）到下一个 return 为止
-  const overdueBranch = workerSrc.slice(
-    workerSrc.indexOf('nextStealRunAt = now + stealOverdueBackoffMs'),
-    workerSrc.indexOf('stealOverdueStrikes = 0;', workerSrc.indexOf('nextStealRunAt = now + stealOverdueBackoffMs')),
-  );
+  // 抓 armStealWake 的过期分支（含退避时刻计算）到下一个 return 为止。
+  // 2026-12-11 上游重构后，重试时刻改由 farmStealRetryAt 承载：
+  //   farmStealRetryAt = now + stealOverdueBackoffMs(strikes);
+  //   nextStealRunAt = farmStealRetryAt || now;
+  // 因此定位锚点同时接受旧的直接赋值与新的 farmStealRetryAt 形式。
+  const anchors = [
+    'nextStealRunAt = now + stealOverdueBackoffMs',
+    'farmStealRetryAt = now + stealOverdueBackoffMs',
+  ];
+  const start = Math.max(...anchors.map(a => workerSrc.indexOf(a)));
+  assert.ok(start > 0, '找到过期退避分支');
+  const overdueBranch = workerSrc.slice(start, workerSrc.indexOf('stealOverdueStrikes = 0;', start));
   assert.ok(overdueBranch.length > 0, '找到过期退避分支');
   assert.match(overdueBranch, /markStealDueAt\(\s*nextStealRunAt\s*\)/,
     '过期分支必须把 due 标成 nextStealRunAt（未来）');
   assert.doesNotMatch(overdueBranch, /markStealDueAt\(\s*dueAt\s*\)/,
     '过期分支不得再把 due 标成 dueAt（过去），那会让 stealIsDue 恒真');
+  // 退避时刻必须是「now + 退避」或「已排定的 farmStealRetryAt」，不能是过去时刻。
+  assert.match(overdueBranch, /nextStealRunAt = (?:now \+ stealOverdueBackoffMs|farmStealRetryAt \|\| now)/,
+    '过期分支的重试时刻必须是未来时刻');
 });
 
 test('a future retry due keeps stealIsDue false through the backoff window', () => {
