@@ -4,6 +4,31 @@ const assert = require('node:assert/strict');
 const { createRanchFriendRoster } = require('../src/services/ranch-friend-roster');
 const proto = require('../src/utils/proto');
 test.before(() => proto.loadProto());
+test('500 QQ friends with sparse proto3 counters resolve to 13 cleanable friends without individual visits', async () => {
+  const ids = Array.from({ length: 500 }, (_, i) => String(11000 + i));
+  const { types } = proto;
+  const pages = [];
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', knownFriends: () => [], origin: () => 'account',
+    network: { getUserState: () => ({ gid: '10' }), withRanchScene: fn => fn({ assertCurrent() {} }),
+      async sendMsgAsync(_, method, body) {
+        let rows;
+        if (method === 'GetAll') rows = ids.map(gid => ({ gid }));
+        else {
+          assert.equal(method, 'GetGameFriends');
+          const page = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          pages.push(...page);
+          rows = page.map(gid => ({ gid, big_farm_status: Number(gid) >= 11487 ? { help_count: 1 } : {} }));
+        }
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({ game_friends: rows })).finish() };
+      } },
+  });
+  const { friends } = await get(false, true);
+  assert.deepEqual(pages, ids);
+  assert.equal(friends.length, 500);
+  assert.equal(friends.filter(row => row.ranchSummary.canSteal === false).length, 500);
+  assert.equal(friends.filter(row => row.ranchSummary.canHelp === false).length, 487);
+  assert.equal(friends.filter(row => row.ranchSummary.canHelp === true).length, 13);
+});
 test('QQ ranch refresh reads every GID in scene 2, resumes a failed batch and replaces stale status', async () => {
   const ids = Array.from({length: 149}, (_, index) => String(9007199254740993n + BigInt(index)));
   let scope = 'first', scene = 1, failed = false, steal = true, leases = 0, calls = [];
@@ -80,4 +105,96 @@ test('QQ still checks authorized known friends when full enumeration is unavaila
   const roster = await get(false,true);
   assert.equal(roster.knownOnly,true); assert.equal(roster.friends[0].ranchSummary.canSteal,true);
   assert.deepEqual(methods,['GetAll','GetGameFriends']);
+});
+
+test('500 ranch friends advance one slice per turn, keep the denied page past 90s and expire only the old hints', async () => {
+  let now = 100000;
+  const ids = Array.from({length: 500}, (_, i) => String(10000 + i));
+  const { types } = proto;
+  const attempts = [], seen = [], reports = [];
+  let refused = false, enumerations = 0, connected = true;
+  const origin = () => {
+    if (!connected) throw Object.assign(new Error('offline'), { code: 'RANCH_OFFLINE' });
+    return 'fixture';
+  };
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin, knownFriends: () => [],
+    now: () => now, onRead: progress => reports.push(progress),
+    network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        let rows;
+        if (method === 'GetAll') { enumerations++; rows = ids.map(gid => ({gid})); }
+        else {
+          assert.equal(method, 'GetGameFriends');
+          const batch = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          attempts.push(batch[0]);
+          if (!refused && batch[0] === ids[140]) {
+            refused = true;
+            throw Object.assign(new Error('quota'), { isGovernedRejection: true, governedRetryAt: now + 60001 });
+          }
+          seen.push(...batch);
+          rows = batch.map(gid => ({ gid, big_farm_status: { can_steal: true, can_help: gid === ids.at(-1) } }));
+        }
+        return { body: types.GetAllFriendsReply.encode(types.GetAllFriendsReply.fromObject({game_friends: rows})).finish() };
+      } },
+  });
+  const first = await get(false, false, true);
+  assert.equal(first.partial, true);
+  assert.equal(reports[0].checked, 105);
+  assert.equal(first.friends.at(-1).ranchSummary, undefined);
+  connected = false;
+  assert.equal(get.nextPageAt(), 0, 'the status panel can read a disconnected clock during a partial scan');
+  connected = true;
+  now = get.nextPageAt();
+  await assert.rejects(get(false, false, true), /quota/);
+  const count = attempts.length;
+  now += 100;
+  await get(false, false, true);
+  assert.equal(attempts.length, count);
+  now += 95000;
+  const tail = await get(false, true);
+  assert.equal(enumerations, 1);
+  assert.deepEqual(attempts.slice(4, 6), [ids[140], ids[140]]);
+  assert.deepEqual(seen, ids);
+  assert.equal(tail.friends[0].ranchSummary, undefined);
+  assert.equal(tail.friends[0].scannedRanchSummary.canSteal, true);
+  assert.equal(tail.friends.at(-1).ranchSummary.canHelp, true);
+  assert.equal(reports.at(-1).checked, 500);
+  now += 90001;
+  await get(false, false, true);
+  assert.equal(enumerations, 2, 'a completed roster still expires at 90 seconds');
+});
+
+test('a manual refresh joining an automatic slice returns the full QQ list once, including via SyncAll', async () => {
+  const {types} = proto;
+  const ids = Array.from({length: 180}, (_, i) => String(22000 + i));
+  let release, enumerations = 0, syncs = 0;
+  const batches = [];
+  const waiting = new Promise(resolve => { release = resolve; });
+  const get = createRanchFriendRoster({ types, platform: () => 'qq', origin: () => 'fixture', knownFriends: () => [],
+    network: { getUserState: () => ({gid: '1'}), withRanchScene: fn => fn({assertCurrent() {}}),
+      async sendMsgAsync(_, method, body) {
+        let rows = [], reply = types.GetAllFriendsReply;
+        if (method === 'GetAll') { enumerations++; await waiting; }
+        else if (method === 'SyncAll') {
+          assert.equal(types.SyncAllFriendsRequest.decode(body).global_scene_id, 2);
+          syncs++; rows = ids.map(gid => ({gid})); reply = types.SyncAllFriendsReply;
+        } else {
+          const batch = types.GetGameFriendsRequest.decode(body).gids.map(String);
+          batches.push(...batch);
+          rows = batch.map(gid => ({ gid, big_farm_status: { can_help: gid === ids.at(-1) } }));
+        }
+        return { body: reply.encode(reply.fromObject({game_friends: rows})).finish() };
+      } },
+  });
+  const auto = get(false, false, true);
+  const manual = get(false, true);
+  const alsoManual = get(false, true);
+  release();
+  assert.ok((await auto).partial);
+  const full = await manual;
+  assert.equal(full, await alsoManual);
+  assert.equal(full.partial, undefined);
+  assert.equal(full.friends.at(-1).ranchSummary.canHelp, true);
+  assert.deepEqual(batches, ids);
+  assert.deepEqual([enumerations, syncs], [1, 1]);
 });

@@ -36,17 +36,19 @@ function countdown(seconds: number, enabled: boolean | undefined, steal = false)
 }
 const nextFarmCheck = computed(() => countdown(checks.value?.farmRemainSec, checks.value?.farmEnabled))
 const nextHelpCheck = computed(() => countdown(checks.value?.helpRemainSec, checks.value?.helpEnabled))
-const nextStealCheck = computed(() => countdown(checks.value?.stealPending ? checks.value.stealRetryRemainSec : checks.value?.stealRemainSec, checks.value?.stealEnabled, true))
+const nextStealCheck = computed(() => {
+  const c = checks.value
+  const next = c?.stealPending ? c.stealRetryRemainSec : c?.stealKnownRemainSec || c?.stealRemainSec
+  return countdown(next, c?.stealEnabled, true)
+})
 const nextStealKnown = computed(() => {
   const c = checks.value
   if (!c || !status.value.connection?.connected || c.stealEnabled === false)
     return ''
-  const left = remaining(c.stealKnownRemainSec)
   const partial = c.stealTimePartial || (!props.ranch && String(status.value.status?.platform).toLowerCase() === 'wx')
-  const known = !c.stealPending && left > 0 && Math.abs(left - remaining(c.stealRemainSec)) > 2
-    ? `${props.ranch ? '好友牧场最早复查' : '好友农田最早成熟'} ${formatDuration(left)}`
-    : ''
-  return [known, partial ? '部分好友成熟时刻不可见' : ''].filter(Boolean).join(' · ')
+  if (!partial)
+    return ''
+  return c.stealKnownRemainSec || c.stealPending ? '部分好友成熟时刻不可见' : '部分好友成熟时刻不可见 · 下次探访倒计时'
 })
 </script>
 
@@ -73,7 +75,7 @@ const nextStealKnown = computed(() => {
           <span
             v-if="helpExpCapped"
             class="rounded bg-amber-100 px-1.5 py-0.5 text-xs text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-            title="今日帮助经验已达上限，帮忙全停，跨日（北京时间 0 点）自动恢复"
+            title="今日农场帮助经验已达上限，北京时间 0 点恢复。牧场好友清理照常。"
           >经验上限</span>
         </div>
         <div class="text-lg font-bold font-mono" :class="helpExpCapped ? 'text-amber-500' : ''">

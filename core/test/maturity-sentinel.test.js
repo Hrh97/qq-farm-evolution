@@ -68,7 +68,7 @@ test('steal tick protects own crops before entering any friend farm', () => {
   const end = src.indexOf('// ==================== 统一调度器', start);
   const body = src.slice(start, end);
   const own = body.indexOf('await runOwnHarvestStrike()');
-  const friend = body.indexOf('await checkFriends({ onlySteal: true })');
+  const friend = body.indexOf('await checkFriends({ onlySteal: true');
   assert.ok(own >= 0, 'own harvest strike exists in steal tick');
   assert.ok(friend > own, 'friend stealing starts only after own harvest');
 });
@@ -201,7 +201,7 @@ test('friend due stealing retains the 80-300ms wake cap and onlySteal path', () 
   assert.match(src, /matureInMs \+ randInt\(80, 300\)/);
   const start = src.indexOf('async function runStealTick');
   const end = src.indexOf('// ==================== 统一调度器', start);
-  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true \}\)/);
+  assert.match(src.slice(start, end), /await checkFriends\(\{ onlySteal: true\b/);
 });
 
 test('known steal maturity waits for its deadline while PREARM remains independent', () => {
@@ -227,15 +227,15 @@ test('no dedicated fertilizer summary floor remains', () => {
   assert.doesNotMatch(src, /const PRIORITY_SUMMARY_FLOOR/);
 });
 
-test('unknown friend maturity uses only a five-to-eight-minute rediscovery fallback', () => {
-  assert.match(src, /STEAL_REDISCOVERY_MIN_MS = 5 \* 60_000/);
-  assert.match(src, /STEAL_REDISCOVERY_MAX_MS = 8 \* 60_000/);
-  const start = src.indexOf('function stealRediscoveryDelayMs');
-  const end = src.indexOf('function idleMaxSleepMs', start);
-  assert.match(
-    src.slice(start, end),
-    /gaussianInt\(STEAL_REDISCOVERY_MIN_MS, STEAL_REDISCOVERY_MAX_MS\)/
-  );
+test('unknown maturity defaults to a fresh five-to-eight-minute draw and can use one specified minute', () => {
+  const { stealRediscoveryDelayMs } = require('../src/utils/behavior');
+  assert.equal(stealRediscoveryDelayMs(min => min), 300000);
+  assert.equal(stealRediscoveryDelayMs((_min, max) => max), 480000);
+  assert.equal(stealRediscoveryDelayMs(() => assert.fail('fixed discovery must not draw jitter'), 1), 60000);
+  for (const unset of [undefined, null, '', 0, -1, 0.5, true, 'invalid'])
+    assert.equal(stealRediscoveryDelayMs(min => min, unset), 300000);
+  const delay = stealRediscoveryDelayMs();
+  assert.ok(delay >= 300000 && delay <= 480000);
 });
 
 test('the steal dashboard clock does not masquerade own-crop maturity as friend maturity', () => {
@@ -279,7 +279,7 @@ test('existing manual and detail friend entries feed clocks and immediately re-a
   const apiCases = src.slice(apiStart, apiEnd);
   assert.match(apiCases, /getFriendLandsDetail/);
   assert.match(apiCases, /doFriendOperation/);
-  assert.ok((apiCases.match(/armStealWake\(\)/g) || []).length >= 4);
+  assert.ok((apiCases.match(/onFarmStealEvidence\(\)/g) || []).length >= 4);
 });
 
 test('ordinary slowdown still cannot block priority HOT or PREARM entry', () => {
@@ -495,7 +495,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       formatIdleRemain: ms => `${Math.round(ms / 60000)}分钟`,
       lastPauseAnnounceAt: 0,
       nextFarmRunAt: Date.now() + 60_000,
-      nextHelpRunAt: Date.now() + 60_000,
+      helpRetryAt: 0, nextHelpRunAt: Date.now() + 60_000,
       STEAL_IDLE_MS: 24 * 60 * 60_000,
       nextScheduledStealAt: () => Date.now() - 1000, resolveStealDueAt: () => Date.now() - 1000,
       stealIsDue: () => true,
@@ -515,7 +515,7 @@ test('普通面板 getFriends 在途：自己成熟收获、好友到点偷菜�
       sentinelPreEnterTimer: null, sentinelPendingPreEnter: null, sentinelEntrySeq: 0,
       getDueWatchFriends: () => [],
       __setUrgentStrikeMode: () => {},
-      getNextStealDueAtMs: () => 0,
+      hasPartialFriendStealTimes: () => false, getNextStealDueAtMs: () => 0,
       getNextWatchDueAt: () => Date.now() + 20,
       getNextWatchlistStealDueAtMs: () => 0,
       mergeDueAt,

@@ -44,6 +44,7 @@ const {
     stealIsImminent,
     getStealDueAt,
     stealOverdueBackoffMs,
+    stealRediscoveryDelayMs,
     markOwnHarvestDueAt,
     ownHarvestIsDue,
     ownHarvestIsImminent,
@@ -96,6 +97,8 @@ const {
     syncFriendsFromGids,
     fetchFriendsDogInfo,
     getNextStealDueAtMs,
+    getNextFarmSummaryWakeAt, isFarmSummaryReadActive,
+    hasPartialFriendStealTimes,
     getNextWatchlistStealDueAtMs,
     setArmStealWakeCallback,
     getWatchlistWakeBeforeMs,
@@ -403,6 +406,40 @@ function canRunRanchAutomation() {
     return isRunning && loginReady && !friendSyncPaused && pauseRemainMsNow() <= 0;
 }
 let unifiedTickActive = false;
+const ranchScheduler = require('../services/ranch-scheduler').createRanchScheduler({
+    read() {
+        try { return require('../services/ranch-service').getRanchSchedule(); }
+        catch { return {}; }
+    },
+    ready: () => unifiedSchedulerRunning && isRunning && loginReady && !friendSyncPaused,
+    pauseMs: pauseRemainMsNow,
+    farmStrikeDue() {
+        const auto = getAutomation();
+        if (ownHarvestStrikeRunning || stealTaskRunning) return true;
+        if (auto.friend === false || !auto.friend_steal) return false;
+        const reserved = getStealDueAt();
+        const now = Date.now();
+        return reserved > 0 && reserved <= now + 1500
+            && nextStealRunAt > 0 && nextStealRunAt <= now;
+    },
+    run: lane => require('../services/ranch-service').runRanchAutomation(lane),
+    arm: delay => workerScheduler.setTimeoutTask('ranch_next_tick', delay, onTimer_ranch_next_tick),
+    cancel: () => workerScheduler.clear('ranch_next_tick'),
+    retryMs: () => randInt(3000, 12000),
+    onStatus(reason, lane, knownAt) {
+        const action = { farm: '自家牧场巡查', help: '好友牧场清理', steal: '好友牧场采摘' }[lane];
+        const message = reason === 'farm_priority' ? `${action}暂缓，等待农场巡查结束`
+            : reason === 'discover' ? '好友牧场暂无已知成熟时刻，按名单分批核对'
+            : knownAt <= Date.now() ? '好友牧场已到采摘时刻，准备检查货架'
+            : `好友牧场下次到点检查货架 ${formatLocalDateTime24(new Date(knownAt))}`;
+        log('牧场', message, { module: 'ranch', automationCategory: 'ranch', event: 'ranch_schedule',
+            logKind: 'status', result: reason, action: lane, ...(knownAt && { knownAt }) });
+    },
+    onError(err) {
+        if (!isTransientNetworkError(err))
+            log('牧场', `牧场检查暂缓 ${err.message}`, { module: 'ranch', event: '牧场检查', result: 'error' });
+    },
+});
 function helpExperienceCapped(auto) {
     if (auto.friend_help_exp_limit !== true) return false;
     const limits = require('../services/friend-operation-limits');
@@ -410,9 +447,7 @@ function helpExperienceCapped(auto) {
     return !limits.getCanGetHelpExp();
 }
 
-function sharedCheckTimes(now, ranch, auto = getAutomation()) {
-    let hints = {};
-    try { hints = ranch?.getRanchSchedule() || {}; } catch { /* An unreadable ranch ledger cannot stop the farm. */ }
+function farmCheckTimes(now, auto = getAutomation()) {
     const cropSteal = auto.friend !== false && !!auto.friend_steal;
     const cropDue = cropSteal ? resolveStealDueAt(now) : 0;
     const cropAt = cropSteal ? nextScheduledStealAt() || now : Infinity;
@@ -423,26 +458,37 @@ function sharedCheckTimes(now, ranch, auto = getAutomation()) {
     const ordinaryFreeAt = Math.max(freeAt, cropSteal && stealIsImminent(1500, now) ? cropAt + 200 : 0);
     const farmAt = Math.max(ordinaryFreeAt, nextFarmRunAt || now);
     const helpExpCapped = helpExperienceCapped(auto);
-    let helpAt = Math.max(ordinaryFreeAt, nextHelpRunAt || now);
+    const sharedHelpAt = Math.max(ordinaryFreeAt, nextHelpRunAt || now);
+    let helpAt = Math.max(ordinaryFreeAt, Math.min(sharedHelpAt, helpRetryAt || Infinity));
     if (helpExpCapped) {
         const serverMs = require('../utils/utils').getServerTimeSec() * 1000 || now;
         const day = 86400_000;
         helpAt = now + day - ((serverMs + 8 * 3600_000) % day);
     }
-    const ranchFarmDue = Number.isFinite(hints.farmAt) ? hints.farmAt : Infinity;
-    const ranchStealDue = Number.isFinite(hints.stealAt) ? hints.stealAt : Infinity;
-    return {
-        farmAt, helpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
-        knownStealAt: cropDue || Infinity, helpExpCapped,
-        ranch: {
-            farmEnabled: !!hints.farm, helpEnabled: !!hints.help, stealEnabled: !!hints.steal,
-            farmAt: hints.farm ? Math.max(ordinaryFreeAt, Math.min(nextFarmRunAt || now, ranchFarmDue)) : Infinity,
-            helpAt: hints.help ? helpAt : Infinity, helpExpCapped: !!hints.help && helpExpCapped,
-            stealAt: hints.steal ? Math.max(ordinaryFreeAt, ranchStealDue) : Infinity,
-            knownStealAt: hints.steal && Number.isFinite(hints.knownStealAt) ? hints.knownStealAt : Infinity,
-            partial: !!hints.partial,
-        },
-    };
+    return { farmAt, helpAt, sharedHelpAt, stealAt: Math.max(freeAt, cropAt), stealEnabled: cropSteal,
+        knownStealAt: cropDue || Infinity, helpExpCapped, partial: cropSteal && hasPartialFriendStealTimes() };
+}
+
+function nextHelpDispatchAt(farm) {
+    if (farm.helpExpCapped && ranchScheduler.getRanchSchedule().help)
+        return Math.min(farm.sharedHelpAt, farm.helpAt);
+    return farm.helpAt;
+}
+
+// Both panels show the ordinary patrol and help opportunities offered to the ranch.
+// Earlier maturity work and retries still wake their respective dispatchers.
+function sharedCheckTimes(now, ranch) {
+    const farm = farmCheckTimes(now);
+    const hints = ranch.getRanchSchedule();
+    return { ...farm, helpAt: farm.helpExpCapped ? farm.helpAt : farm.sharedHelpAt, ranch: {
+        farmEnabled: !!hints.farm, helpEnabled: !!hints.help, stealEnabled: !!hints.steal,
+        farmAt: hints.farm ? farm.farmAt : Infinity,
+        helpAt: hints.help ? farm.sharedHelpAt : Infinity,
+        helpExpCapped: false,
+        stealAt: hints.steal ? hints.stealAt ?? Infinity : Infinity,
+        knownStealAt: hints.steal ? hints.knownStealAt ?? Infinity : Infinity,
+        partial: !!hints.partial,
+    } };
 }
 
 function nextCheckStatus(now, checks, pauseMs) {
@@ -464,9 +510,13 @@ function nextCheckStatus(now, checks, pauseMs) {
 function onRanchScheduleChanged() {
     if (!unifiedSchedulerRunning || !loginReady) return;
     const now = Date.now();
-    const { ranch } = sharedCheckTimes(now, require('../services/ranch-service'));
-    if (Math.min(ranch.farmAt, ranch.stealAt, ranch.knownStealAt) < getIdleProtectionUntil(now)) setIdleProtectionUntil(0);
-    if (!unifiedTickActive) scheduleUnifiedNextTick();
+    const due = ranchScheduler.getRanchSchedule();
+    const helpAt = due.help ? Math.min(due.helpAt, nextHelpRunAt || now) : Infinity;
+    const wake = Math.min(due.farmAt, due.stealAt, helpAt) < getIdleProtectionUntil(now);
+    if (wake) setIdleProtectionUntil(0);
+    if (!unifiedTickActive && (wake || (due.help && helpExperienceCapped(getAutomation()))))
+        scheduleUnifiedNextTick();
+    ranchScheduler.refresh();
 }
 // Older warm checkpoints restore this interval before refreshing the unified scheduler.
 function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
@@ -490,9 +540,10 @@ async function onTimer_sweet_potato_automation() {
     }
 }
 function startRanchAutomationTimer() {
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     retireRanchInterval();
     if (!loginReady) return;
+    ranchScheduler.start();
     if (!workerScheduler.has('sweet_potato_automation'))
         workerScheduler.setIntervalTask('sweet_potato_automation', 30000, onTimer_sweet_potato_automation, { preventOverlap: true });
 }
@@ -584,6 +635,7 @@ function applyIntervalsToRuntime(intervals) {
     const stealRange = normalizeIntervalRangeSec(iv.stealMin, iv.stealMax, 25);
     CONFIG.stealCheckIntervalMin = stealRange.min * 1000;
     CONFIG.stealCheckIntervalMax = stealRange.max * 1000;
+    CONFIG.stealRediscoveryMinutes = iv.stealRediscoveryMinutes ?? null;
 }
 
 /** 在 [minMs, maxMs] 范围内取一个偏中间的毫秒数 */
@@ -614,32 +666,32 @@ function capDelayByMatureInMs(delayMs, matureInMs, { steal = false } = {}) {
 
 // ==================== 统一调度时间重置 ====================
 
-function resetUnifiedSchedule() {
-    const farmDelay = randomIntervalMs(
+function resetUnifiedSchedule({ farm = true, help = true, steal = true } = {}) {
+    const now = Date.now();
+    if (farm) nextFarmRunAt = now + randomIntervalMs(
         CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 8000,
         CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 12000
     );
-    const helpDelay = randomIntervalMs(
-        CONFIG.helpCheckIntervalMin || 30000,
-        CONFIG.helpCheckIntervalMax || 35000
-    );
-    const stealDelay = randInt(800, 2000);
-    const now = Date.now();
-    nextFarmRunAt = now + farmDelay;
-    nextHelpRunAt = now + helpDelay;
-    nextStealRunAt = now + stealDelay;
-    markStealDueAt(nextStealRunAt);
+    if (help) {
+        helpRetryAt = 0;
+        nextHelpRunAt = now + randomIntervalMs(CONFIG.helpCheckIntervalMin || 30000, CONFIG.helpCheckIntervalMax || 35000);
+    }
+    if (steal) {
+        nextStealRunAt = now + randInt(800, 2000);
+        markStealDueAt(getAutomation().friend_steal ? nextStealRunAt : 0);
+    }
 }
 
 // ==================== 农场 Tick ====================
 
-async function runFarmTick(autoConfig, ranch) {
+async function runFarmTick(autoConfig, onPatrol) {
     if (pauseRemainMsNow() > 0) return;
     if (farmTaskRunning || friendSyncPaused) return;
-    if ((stealIsDue() || stealIsImminent(1500)) && !ownHarvestIsDue()) return;
+    if (autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500)) && !ownHarvestIsDue()) return;
     farmTaskRunning = true;
 
     try {
+        onPatrol?.('farm');
         if (autoConfig.farm) await checkFarm();
         if (pauseRemainMsNow() <= 0) await flushOwnPriorityDeferred();
         if (pauseRemainMsNow() > 0) return;
@@ -650,8 +702,6 @@ async function runFarmTick(autoConfig, ranch) {
         if (autoConfig.fertilizer_gift) await openFertilizerGiftPacksSilently();
         if (autoConfig.seed_gift_auto_open) await openSeedGiftPacksSilently();
     } catch { } finally {
-        if (ranch) await runRanchTurn(ranch, 'farm');
-
         const patrol = randomIntervalMs(
             CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 8000,
             CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 12000
@@ -679,16 +729,23 @@ async function runFarmTick(autoConfig, ranch) {
 
 let helpTaskRunning = false;
 let nextHelpRunAt = 0;
+let helpRetryAt = 0;
 
-async function runHelpTick(autoConfig, ranch) {
+async function runHelpTick(autoConfig, onPatrol, farmHelpAllowed = true) {
     if (helpTaskRunning || friendSyncPaused) return;
     if (ownHarvestIsDue() || ownHarvestIsImminent(10_000)) return;
-    if (stealIsDue() || stealIsImminent(1500)) return;
+    if (autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500))) return;
     helpTaskRunning = true;
-
+    let deferredUntil = 0;
+    const sharedTurn = nextHelpRunAt <= Date.now();
+    const retryBlocked = helpRetryAt > Date.now();
     try {
-        if (autoConfig.friend_help) await checkFriends({ onlyHelp: true });
-        if (autoConfig.friend_golden_bug) await runGoldenBugPlacement();
+        if (sharedTurn) onPatrol?.('help');
+        if (retryBlocked || !farmHelpAllowed) return;
+        if (autoConfig.friend_help) await checkFriends({
+            onlyHelp: true, onDeferred: until => { deferredUntil = until || Date.now(); },
+        });
+        if (!deferredUntil && autoConfig.friend_golden_bug) await runGoldenBugPlacement();
     } catch (err) {
         if (!isTransientNetworkError(err)) {
             log('系统', `帮助巡查执行失败: ${  err.message}`, {
@@ -698,20 +755,18 @@ async function runHelpTick(autoConfig, ranch) {
             });
         }
     } finally {
-        if (ranch && !helpExperienceCapped(autoConfig)) await runRanchTurn(ranch, 'help');
-        const patrol = randomIntervalMs(
-            CONFIG.helpCheckIntervalMin || 30000,
-            CONFIG.helpCheckIntervalMax || 35000
-        );
-        const horizon = nextIdleHorizonMs();
-        const nap = idleNapMs(horizon, patrol, {
-            maxSleepMs: idleMaxSleepMs(),
-            minSleepMs: idleMinSleepMs(),
-            activeMs: effectiveWakeBeforeMs(),
-        });
-        const delay = Math.max(nap, ordinarySlowdownFloorMs('help'));
-        nextHelpRunAt = Date.now() + delay;
-        logIdleSleep(delay, horizon, { activeMs: effectiveWakeBeforeMs() });
+        if (sharedTurn) {
+            const patrol = randomIntervalMs(CONFIG.helpCheckIntervalMin || 30000, CONFIG.helpCheckIntervalMax || 35000);
+            const horizon = nextIdleHorizonMs();
+            const delay = Math.max(ordinarySlowdownFloorMs('help'), idleNapMs(horizon, patrol, {
+                maxSleepMs: idleMaxSleepMs(), minSleepMs: idleMinSleepMs(), activeMs: effectiveWakeBeforeMs(),
+            }));
+            nextHelpRunAt = Date.now() + delay;
+            if (!deferredUntil) logIdleSleep(delay, horizon, { activeMs: effectiveWakeBeforeMs() });
+        }
+        if (!retryBlocked && farmHelpAllowed) helpRetryAt = deferredUntil
+            ? Math.max(deferredUntil, Date.now() + Math.max(randInt(3000, 12000), ordinarySlowdownFloorMs('help')))
+            : 0;
         if (autoConfig.friend !== false && autoConfig.friend_steal) armStealWake();
         helpTaskRunning = false;
     }
@@ -721,21 +776,6 @@ async function runHelpTick(autoConfig, ranch) {
 
 let stealTaskRunning = false;
 let nextStealRunAt = 0;
-const STEAL_REDISCOVERY_MIN_MS = 5 * 60_000;
-const STEAL_REDISCOVERY_MAX_MS = 8 * 60_000;
-// ponytail: 重点好友摘要刷新下限，60-120s 高斯抖动。请求代价是空闲期每下限
-// 一次 getAllFriends（全部好友共用一次请求）；要更快的催熟捕获就收紧这两个值，
-// 代价是更高请求密度（防封红线内已尽量取宽）。
-
-/**
- * 只有完全没有成熟墙钟时才低频重新发现。普通偷菜有已知时刻后直接等到点，
- * 不再借用施肥观察窗口做 3-5 秒/15-30 秒摘要重查。重点用户施肥 HOT、
- * 自然成熟 PREARM 都有各自的 nextVisitAt，会独立并入 armStealWake。
- */
-function stealRediscoveryDelayMs() {
-    return gaussianInt(STEAL_REDISCOVERY_MIN_MS, STEAL_REDISCOVERY_MAX_MS);
-}
-
 function idleMaxSleepMs() {
     const minutes = Number((getFriendQuietHours() || {}).maxSleepMinutes) || 120;
     return Math.max(1, Math.min(720, minutes)) * 60 * 1000;
@@ -835,7 +875,6 @@ function ownHarvestDueAt() {
 function resolveStealDueAt(now = Date.now()) {
     return mergeDueAt(
         Number(getNextStealDueAtMs()) || 0,
-        Number(getStealDueAt()) || 0,
         getNextWatchDueAt(now),
         Number(getNextWatchlistStealDueAtMs()) || 0
     );
@@ -1035,6 +1074,7 @@ async function runSentinelStrike() {
         && sentinelPreEnter.enteredAt > 0
         ? sentinelPreEnter
         : null;
+    let nextFriendDue = false;
     try {
         if (autoConfig.friend_steal && !ownHarvestIsImminent(10_000)) {
             // 抢收紧急通道：到点链路（Enter/CheckCanOperate/Harvest/Leave）
@@ -1043,6 +1083,7 @@ async function runSentinelStrike() {
             if (typeof setUrgentStrikeMode === 'function') setUrgentStrikeMode(15_000);
             const handled = await checkFriends({
                 onlySteal: true,
+                onNextFriendDue: () => { nextFriendDue = true; },
                 preEnter: preEnter
                     ? {
                         gid: preEnter.gid,
@@ -1063,7 +1104,7 @@ async function runSentinelStrike() {
     finally {
         clearSentinelPreEnter();
         // The completed attempt consumes this turn, including the last known crop maturity.
-        armStealWake(Date.now(), true);
+        armStealWake(Date.now(), true, nextFriendDue);
     }
 }
 
@@ -1108,53 +1149,65 @@ function armMaturitySentinel(now = Date.now()) {
 
 // 偷菜 due 连续「已过期仍未被一轮成功巡查清掉」的次数；恢复到未来 due 即清零。
 let stealOverdueStrikes = 0;
+let farmStealRetryAt = 0;
+let farmDiscoveryAt = 0;
 
-function armStealWake(now = Date.now(), checked = false) {
+function armStealWake(now = Date.now(), checked = false, nextFriendDue = false) {
     const watchlistDue = Number(getNextWatchlistStealDueAtMs()) || 0;
     const dueAt = mergeDueAt(
         Number(getNextStealDueAtMs()) || 0,
         getNextWatchDueAt(now),
         watchlistDue
     );
-    if (dueAt > now) {
-        stealOverdueStrikes = 0;
-        // 普通偷菜按成熟墙钟一次性到点唤醒；若 dueAt 来自 HOT/PREARM，
-        // 它本身就是该目标下一次独立进门时刻，不需要全好友摘要轮询。
-        nextStealRunAt = dueAt + randInt(30, 120);
-        markStealDueAt(dueAt);
-        armMaturitySentinel(now);
-        return;
-    }
+    const discoveryNeeded = !dueAt || hasPartialFriendStealTimes();
+    if (!discoveryNeeded) farmDiscoveryAt = 0;
+    else if (!farmDiscoveryAt || (checked && farmDiscoveryAt <= now))
+        farmDiscoveryAt = now + stealRediscoveryDelayMs(undefined, CONFIG.stealRediscoveryMinutes);
+
+    const pageAt = getNextFarmSummaryWakeAt();
     armMaturitySentinel(now);
-    if (dueAt > 0) {
-        // 过期 due 从第一次重试起就使用短退避；连续清不掉再指数退避 + 抖动，
-        // 避免统一 tick 的 100ms 地板把 GetAll 打成固定间隔请求风暴。
-        nextStealRunAt = now + stealOverdueBackoffMs(stealOverdueStrikes);
-        stealOverdueStrikes = Math.min(stealOverdueStrikes + 1, 8);
+    if (dueAt > 0 && dueAt <= now) {
+        if (nextFriendDue) {
+            farmStealRetryAt = stealOverdueStrikes = 0;
+        } else if (checked) {
+            farmStealRetryAt = now + stealOverdueBackoffMs(stealOverdueStrikes);
+            stealOverdueStrikes = Math.min(stealOverdueStrikes + 1, 8);
+        }
         // 过期 due 必须指向本次退避后的未来重试时刻，不能停留在过去的成熟时刻：
         // 否则 stealIsDue() 在整个退避窗口内恒真，runUnifiedTick 每轮都进 steal
         // 分支并 return，帮助互动永远调度不到，且偷菜按 100ms 地板超频打满
         // friend 60s 预算（实测单段 107 次），好友互动每日任务会永久卡住。
         // 退避窗口内 stealIsDue()=false，帮好友/农场才有机会执行、预算也能退潮。
+        // farmStealRetryAt 为 0 时退化成 now（好友已到点，下一轮立即重试），同样不是过去时刻。
+        nextStealRunAt = farmStealRetryAt || now;
         markStealDueAt(nextStealRunAt);
         return;
     }
+
     stealOverdueStrikes = 0;
-    // Farm and help turns must not keep pushing an already armed discovery turn into the future.
-    if (checked || !nextStealRunAt || nextStealRunAt > now + STEAL_REDISCOVERY_MAX_MS || getStealDueAt() > 0)
-        nextStealRunAt = now + stealRediscoveryDelayMs();
-    markStealDueAt(0);
+    farmStealRetryAt = 0;
+    if (dueAt > now) {
+        nextStealRunAt = dueAt + randInt(30, 120);
+        if (farmDiscoveryAt) nextStealRunAt = Math.min(nextStealRunAt, farmDiscoveryAt);
+        markStealDueAt(dueAt);
+    } else {
+        nextStealRunAt = farmDiscoveryAt;
+        markStealDueAt(0);
+    }
+    if (pageAt) nextStealRunAt = Math.min(nextStealRunAt || Infinity, Math.max(pageAt, checked ? now + 2000 : now));
 }
 
-async function runRanchTurn(ranch, lane) {
-    if (!canRunRanchAutomation()) return;
-    try {
-        const schedule = ranch.getRanchSchedule();
-        if (schedule[lane] && (lane !== 'steal' || schedule.stealAt <= Date.now())) await ranch.runRanchAutomation(lane);
-    } catch (err) {
-        if (!isTransientNetworkError(err))
-            log('牧场', `牧场检查暂缓 ${err.message}`, { module: 'ranch', event: '牧场检查', result: 'error' });
-    }
+function onFarmStealEvidence() {
+    const auto = getAutomation();
+    if (auto.friend === false || !auto.friend_steal) { markStealDueAt(0); return; }
+    const previous = nextStealRunAt;
+    const now = Date.now();
+    armStealWake(now);
+    const knownAt = getStealDueAt();
+    const wakeIdle = knownAt > 0 && knownAt < getIdleProtectionUntil(now);
+    if (wakeIdle) setIdleProtectionUntil(0);
+    if (!unifiedTickActive && unifiedSchedulerRunning && loginReady && (wakeIdle || !previous || nextStealRunAt < previous))
+        scheduleUnifiedNextTick();
 }
 
 async function runStealTick(autoConfig) {
@@ -1163,10 +1216,11 @@ async function runStealTick(autoConfig) {
     try {
         if (autoConfig.farm && autoConfig.harvest && ownHarvestIsDue()) await runOwnHarvestStrike();
         if (ownHarvestIsDue() || ownHarvestIsImminent(10_000)) return;
+        let nextFriendDue = false;
         try {
-            await checkFriends({ onlySteal: true });
+            await checkFriends({ onlySteal: true, onNextFriendDue: () => { nextFriendDue = true; } });
         } finally {
-            armStealWake(Date.now(), true);
+            armStealWake(Date.now(), true, nextFriendDue);
         }
     } catch (err) {
         if (!isTransientNetworkError(err))
@@ -1187,7 +1241,7 @@ function nextActivityRewardsAt() {
     return Infinity; // The expired season has no automatic deadline.
 }
 
-async function runUnifiedTick(ranch) {
+async function runUnifiedTick(onPatrol) {
     if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
 
     // Own maturity keeps its independent guard; ordinary farm/friend work remains paused.
@@ -1206,10 +1260,6 @@ async function runUnifiedTick(ranch) {
                 pauseRemainMs: pauseRemain,
             });
         }
-        nextFarmRunAt = now + pauseRemain;
-        nextHelpRunAt = now + pauseRemain;
-        nextStealRunAt = now + pauseRemain;
-        markStealDueAt(now + pauseRemain);
         return;
     }
 
@@ -1237,19 +1287,14 @@ async function runUnifiedTick(ranch) {
             return;
         }
     }
-    const checks = sharedCheckTimes(now, ranch, autoConfig);
+    const checks = farmCheckTimes(now, autoConfig);
     if (!checks.stealEnabled) markStealDueAt(0);
     if (now >= checks.stealAt) {
         await runStealTick(autoConfig);
         return;
     }
-    if (now >= checks.ranch.stealAt) {
-        await runRanchTurn(ranch, 'steal');
-        if (pauseRemainMsNow() > 0) return;
-    }
-    if (now >= checks.farmAt) await runFarmTick(autoConfig, ranch);
-    else if (now >= checks.ranch.farmAt) await runRanchTurn(ranch, 'farm');
-    if (pauseRemainMsNow() <= 0 && now >= checks.helpAt) await runHelpTick(autoConfig, ranch);
+    if (now >= checks.farmAt) await runFarmTick(autoConfig, onPatrol);
+    if (pauseRemainMsNow() <= 0 && Date.now() >= nextHelpDispatchAt(checks)) await runHelpTick(autoConfig, onPatrol, !checks.helpExpCapped);
 }
 
 function scheduleUnifiedNextTick() {
@@ -1263,13 +1308,16 @@ function scheduleUnifiedNextTick() {
 
     const now = Date.now();
     const activityAt = nextActivityRewardsAt(now);
-    const checks = sharedCheckTimes(now, require('../services/ranch-service'));
+    const checks = farmCheckTimes(now);
+    const helpAt = nextHelpDispatchAt(checks);
     let pauseRemain = pauseRemainMsNow();
-    if (pauseRemain <= 0) {
+    if (pauseRemain <= 0 && getFriendQuietHours().idleProtectionEnabled === true) {
+        const ranch = ranchScheduler.getRanchSchedule();
         const until = planIdleProtection({
-            enabled: getFriendQuietHours().idleProtectionEnabled,
-            now, farmAt: Math.min(checks.farmAt, checks.ranch.farmAt, checks.ranch.stealAt, activityAt), helpAt: checks.helpAt,
-            ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, checks.ranch.knownStealAt),
+            enabled: !ranchScheduler.isRunning(),
+            now, farmAt: Math.min(checks.farmAt, ranch.farmAt, ranch.stealAt, activityAt),
+            helpAt: Math.min(helpAt, ranch.helpAt),
+            ownDueAt: ownHarvestDueAt(), stealDueAt: Math.min(checks.knownStealAt, ranch.knownStealAt ?? Infinity),
             horizonMs: nextIdleHorizonMs(now), activeMs: effectiveWakeBeforeMs(now),
         });
         if (until > now) {
@@ -1286,7 +1334,7 @@ function scheduleUnifiedNextTick() {
         workerScheduler.setTimeoutTask('unified_next_tick', pauseRemain, onTimer_unified_next_tick);
         return;
     }
-    const nearest = Math.min(checks.farmAt, checks.helpAt, checks.stealAt, checks.ranch.farmAt, checks.ranch.stealAt, activityAt);
+    const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt);
     const waitMs = Math.max(100, nearest - now);
     if (waitMs >= 60_000) {
         markIdleQuietUntil(now + waitMs);
@@ -1311,6 +1359,9 @@ function stopUnifiedScheduler() {
     setIdleProtectionUntil(0);
     markIdleQuietUntil(0);
     unifiedSchedulerRunning = false;
+    ranchScheduler.stop();
+    farmDiscoveryAt = farmStealRetryAt = stealOverdueStrikes = 0;
+    helpRetryAt = 0;
     farmTaskRunning = false;
     helpTaskRunning = false;
     stealTaskRunning = false;
@@ -1353,12 +1404,25 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
 
     const intervals = config && config.intervals && typeof config.intervals === 'object'
         ? config.intervals : null;
+    const { farmCheckIntervalMin, farmCheckIntervalMax, helpCheckIntervalMin, helpCheckIntervalMax, stealRediscoveryMinutes } = CONFIG;
     if (intervals) applyIntervalsToRuntime(intervals);
 
     if (loginReady) {
         refreshFarmCheckLoop(3000);
         refreshFriendCheckLoop(12000);
-        resetUnifiedSchedule();
+        const auto = getAutomation();
+        const stealEnabled = auto.friend !== false && !!auto.friend_steal;
+        resetUnifiedSchedule({
+            farm: !nextFarmRunAt || CONFIG.farmCheckIntervalMin !== farmCheckIntervalMin || CONFIG.farmCheckIntervalMax !== farmCheckIntervalMax,
+            help: !nextHelpRunAt || CONFIG.helpCheckIntervalMin !== helpCheckIntervalMin || CONFIG.helpCheckIntervalMax !== helpCheckIntervalMax,
+            steal: stealEnabled && (!nextStealRunAt || prevAuto.friend === false || !prevAuto.friend_steal),
+        });
+        if (!stealEnabled) { markStealDueAt(0); clearSentinel(); }
+        else if (farmDiscoveryAt && stealRediscoveryMinutes !== CONFIG.stealRediscoveryMinutes) {
+            farmDiscoveryAt = 0;
+            armStealWake();
+        }
+        ranchScheduler.refresh();
         armOwnHarvestGuard();
         scheduleUnifiedNextTick();
 
@@ -1606,7 +1670,7 @@ function onFriendLandsChanged(info) {
         // 不等巡田循环——与 1 秒档扫地双保险。混合通知只把非回声地块交给快车道。
         const { fastLaneSteal } = require('../services/friend-visit');
         fastLaneSteal(hostGid, externalLands);
-        armStealWake();
+        onFarmStealEvidence();
     } catch { }
 }
 
@@ -1726,7 +1790,7 @@ async function handleApiCall(msg) {
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || method === 'getSweetPotatoActivity'
         || method === 'getSweetPotatoReadScope' || method === 'runSweetPotatoTrade'
-        || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
+        || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
             sendToMaster({
@@ -1820,19 +1884,19 @@ async function handleApiCall(msg) {
                 break;
             case 'getFriendLands':
                 result = await getFriendLandsDetail(args[0]);
-                armStealWake();
+                onFarmStealEvidence();
                 break;
             case 'doFriendOp':
                 result = await doFriendOperation(args[0], args[1]);
-                armStealWake();
+                onFarmStealEvidence();
                 break;
             case 'getFriendDogInfo':
                 result = await getFriendDogInfo(args[0]);
-                armStealWake();
+                onFarmStealEvidence();
                 break;
             case 'batchGetFriendDogInfo':
                 result = await batchGetFriendDogInfo(args[0]);
-                armStealWake();
+                onFarmStealEvidence();
                 break;
             case 'syncFriendsFromGids':
                 result = await syncFriendsFromGids(args[0]);
@@ -1859,7 +1923,7 @@ async function handleApiCall(msg) {
             case 'clearBreaker': {
                 const cleared = require('../services/request-governor').clearBreaker();
                 if (cleared) {
-                    resetUnifiedSchedule();
+                    resetUnifiedSchedule({ steal: false });
                     armOwnHarvestGuard();
                     armStealWake();
                     scheduleUnifiedNextTick();
@@ -2022,6 +2086,7 @@ async function handleApiCall(msg) {
             case 'getRanchFriends':
             case 'getRanchFriend':
             case 'getRanchCleanOperation':
+            case 'getRanchOperation':
             case 'reportRanchFriendPanel':
             case 'getRanchState':
             case 'prepareRanchAction':
@@ -2034,8 +2099,9 @@ async function handleApiCall(msg) {
                 if (method === 'getRanchAutomation') result = await ranch.getRanchAutomation();
                 else if (method === 'setRanchAutomation') result = await ranch.setRanchAutomation(args[0]);
                 else if (method === 'getRanchFriends') result = await ranch.getRanchFriends();
-                else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0]);
+                else if (method === 'getRanchFriend') result = await ranch.getRanchFriend(args[0], args[1] === true);
                 else if (method === 'getRanchCleanOperation') result = await ranch.getRanchCleanOperation(args[0]);
+                else if (method === 'getRanchOperation') result = await ranch.getRanchOperation(args[0]);
                 else if (method === 'getRanchState') result = await ranch.getRanchState(args[0], args[1]);
                 else if (method === 'reportRanchFriendPanel') result = await ranch.reportRanchFriendPanel();
                 else if (method === 'prepareRanchAction') result = await ranch.prepareRanchAction(args[0], args[1]);
@@ -2191,6 +2257,7 @@ async function handleApiCall(msg) {
 
     if (isFriendSync) {
         friendSyncPaused = false;
+        onRanchScheduleChanged();
         log('系统', '好友同步操作完成，已恢复自动化进程', {
             module: 'system', event: '好友同步恢复', method
         });
@@ -2330,7 +2397,7 @@ function syncStatus() {
     const stats = require('../services/stats').getStats(statusData, userState, connected, limits);
 
     const now = Date.now();
-    const checks = sharedCheckTimes(now, require('../services/ranch-service'));
+    const checks = sharedCheckTimes(now, ranchScheduler);
     const slowdownNow = getBreakerState(now);
     stats.slowdown = slowdownNow.active
         ? {
@@ -2358,6 +2425,7 @@ function syncStatus() {
     const pauseMs = pauseRemainMsNow();
     stats.nextChecks = nextCheckStatus(now, checks, pauseMs);
     stats.ranchNextChecks = nextCheckStatus(now, checks.ranch, pauseMs);
+    if (connected) stats.ranchDailyEarnings = require('../services/ranch-service').getRanchDailyEarnings();
     stats.automation = getAutomation();
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
@@ -2484,11 +2552,13 @@ async function onLoginReady() {
     startFarmCheckLoop({ externalScheduler: true });
     startFriendCheckLoop({ externalScheduler: true });
     // 重点巡田读到新成熟时刻时立即重排偷菜唤醒
-    setArmStealWakeCallback(armStealWake);
+    setArmStealWakeCallback(onFarmStealEvidence);
     armOwnHarvestGuard();
 
     // 启动统一调度器
     if (unifiedSchedulerRunning) {
+        ranchScheduler.stop();
+        farmDiscoveryAt = farmStealRetryAt = stealOverdueStrikes = 0;
         resetUnifiedSchedule();
         scheduleUnifiedNextTick();
     } else {
@@ -2599,9 +2669,15 @@ async function onTimer_own_harvest_guard() {
 async function onTimer_unified_next_tick() {
     if (unifiedTickActive) return;
     unifiedTickActive = true;
-    try { await runUnifiedTick(require('../services/ranch-service')); }
-    finally { unifiedTickActive = false; scheduleUnifiedNextTick(); }
+    try { await runUnifiedTick(ranchScheduler.offer); }
+    finally {
+        unifiedTickActive = false;
+        scheduleUnifiedNextTick();
+        ranchScheduler.farmTurnEnded();
+    }
 }
+
+function onTimer_ranch_next_tick() { return ranchScheduler.tick(); }
 
 function onTimer_mystery_shop_auto_buy_after_save() {
                     return runMysteryShopAutoBuy().catch(() => null);
@@ -2658,15 +2734,16 @@ function onTimer_ws_error_cleanup() {
 
 function bindWorkerSessionState() {
     initializeScheduledRipen();
-    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged);
+    require('../services/ranch-service').bindRanchAutomation(canRunRanchAutomation, onRanchScheduleChanged, () => stealTaskRunning || isFarmSummaryReadActive());
     workerScheduler.bindIntervalTask('ranch_automation', retireRanchInterval);
+    workerScheduler.bindTimeoutTask('ranch_next_tick', onTimer_ranch_next_tick);
     workerScheduler.bindIntervalTask('sweet_potato_automation', onTimer_sweet_potato_automation);
     workerScheduler.bindTimeoutTask('sentinel_strike', runSentinelStrike);
     workerScheduler.bindTimeoutTask('sentinel_pre_enter', onSentinelPreEnterTimer);
     bindWorkerNetworkEvents();
     globalThis.__farmSessionBridge.setLoginCallback(onLoginReady);
     if (loginReady) bindWorkerReadyEvents();
-    setArmStealWakeCallback(armStealWake);
+    setArmStealWakeCallback(onFarmStealEvidence);
         workerScheduler.bindIntervalTask('daily_routine_interval', onTimer_daily_routine_interval);
         workerScheduler.bindTimeoutTask('own_harvest_guard', onTimer_own_harvest_guard);
         workerScheduler.bindTimeoutTask('unified_next_tick', onTimer_unified_next_tick);
@@ -2778,7 +2855,11 @@ async function onSentinelPreEnterTimer() {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState } = require('../services/business-state');
-  registerDataState('core/worker.js', () => ({ isRunning, loginReady, appliedConfigRevision, unifiedSchedulerRunning, farmTaskRunning, nextFarmRunAt, lastStatusHash, lastStatusSentAt, harvestSellRunning, wsErrorHandledAt, lastDailyRunDate, friendSyncPaused, helpTaskRunning, nextHelpRunAt, stealTaskRunning, nextStealRunAt, lastIdleSleepLogAt, lastIdleAwakeReason, ownHarvestArmedFor, ownHarvestRetryAttempt, ownHarvestStrikeRunning, lastOwnHarvestFailureLogAt, sentinelArmedFor, sentinelPreEnter, stealOverdueStrikes, lastPauseAnnounceAt, sentinelPendingPreEnter, sentinelEntrySeq }), value => {
+  registerDataState('core/worker.js', () => ({ isRunning, loginReady, appliedConfigRevision, unifiedSchedulerRunning, farmTaskRunning, nextFarmRunAt, lastStatusHash, lastStatusSentAt, harvestSellRunning, wsErrorHandledAt, lastDailyRunDate, friendSyncPaused, helpTaskRunning, nextHelpRunAt, stealTaskRunning, nextStealRunAt, lastIdleSleepLogAt, lastIdleAwakeReason, ownHarvestArmedFor, ownHarvestRetryAttempt, ownHarvestStrikeRunning, lastOwnHarvestFailureLogAt, sentinelArmedFor, sentinelPreEnter, stealOverdueStrikes, lastPauseAnnounceAt, sentinelPendingPreEnter, sentinelEntrySeq, helpRetryAt, farmDiscoveryAt, farmStealRetryAt, ranchClock: ranchScheduler.snapshot() }), value => {
+      ranchScheduler.restore(value.ranchClock);
+      farmDiscoveryAt = Number(value.farmDiscoveryAt) || 0;
+      farmStealRetryAt = Number(value.farmStealRetryAt) || 0;
+      helpRetryAt = Number(value.helpRetryAt) || 0;
       isRunning = value.isRunning;
       loginReady = value.loginReady;
       appliedConfigRevision = value.appliedConfigRevision;
@@ -2807,5 +2888,5 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
       lastPauseAnnounceAt = value.lastPauseAnnounceAt;
       sentinelPendingPreEnter = value.sentinelPendingPreEnter;
       sentinelEntrySeq = value.sentinelEntrySeq;
-  }, { idle: () => !farmTaskRunning && !helpTaskRunning && !stealTaskRunning && !ownHarvestStrikeRunning && !harvestSellRunning, bind: bindWorkerSessionState, });
+  }, { idle: () => !ranchScheduler.isRunning() && !farmTaskRunning && !helpTaskRunning && !stealTaskRunning && !ownHarvestStrikeRunning && !harvestSellRunning, bind: bindWorkerSessionState, });
 }

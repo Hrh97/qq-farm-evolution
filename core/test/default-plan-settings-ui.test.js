@@ -392,8 +392,8 @@ test('shared timing panel drops dead steal interval inputs and renders maturity 
   config.intervals.stealMax = 456;
   const page = await mountPage(t, config);
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小|偷菜巡查最大/, 'ineffective steal interval inputs must not render');
-  assert.match(textOf(page.root), /偷菜检查按好友作物成熟时间自动安排/);
-  assert.match(textOf(page.root), /暂无成熟时间时，约每5–8分钟重新发现/);
+  assert.match(textOf(page.root), /农场和牧场各自按好友成熟时间检查/);
+  assert.match(textOf(page.root), /留空则每次随机等待 5–8 分钟/);
   assert.match(textOf(page.root), /重点好友仍按在线状态和成熟时间检查/);
   for (const label of ['农场巡查最小 (秒)', '农场巡查最大 (秒)', '帮助巡查最小 (秒)', '帮助巡查最大 (秒)', '种植延迟 (秒)', '偷菜延迟 (秒)']) {
     const control = input(page.root, label);
@@ -409,10 +409,12 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.doesNotMatch(textOf(page.root), /偷菜巡查最小/);
   await setInput(page, '农场巡查最小 (秒)', 11);
   await setInput(page, '帮助巡查最大 (秒)', 44);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', 1);
   await setInput(page, '偷菜延迟 (秒)', 9);
   const saved = await save(page);
   assert.equal(saved.intervals.farmMin, 11);
   assert.equal(saved.intervals.helpMax, 44);
+  assert.equal(saved.intervals.stealRediscoveryMinutes, 1);
   assert.equal(saved.stealDelaySeconds, 9);
   assert.equal(saved.intervals.stealMin, 123, 'compat stealMin must pass through the real model chain untouched');
   assert.equal(saved.intervals.stealMax, 456, 'compat stealMax must pass through the real model chain untouched');
@@ -422,6 +424,11 @@ test('non-default steal intervals survive real load, valid timing edits, save an
   assert.equal(reloaded.intervals.stealMin, 123);
   assert.equal(reloaded.intervals.stealMax, 456);
   assert.equal(reloaded.intervals.farmMin, 11);
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, 1);
+  await setInput(page, '未知成熟时间的重新发现间隔（分钟）', '');
+  assert.equal((await save(page)).intervals.stealRediscoveryMinutes, null);
+  await page.reload();
+  assert.equal(input(page.root, '未知成熟时间的重新发现间隔（分钟）').props.value, '');
 });
 
 test('page load and local timing edits perform zero PUT', async (t) => {
@@ -557,7 +564,7 @@ test('the real sale controls show the three choices only when enabled and recove
 test('the account sale controls publish the switch and scope together and retry a failed disk save', async t => {
   const backend = require('../src/models/store');
   const id = 'synthetic-sale-settings';
-  backend.applyConfigSnapshot({ automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
+  backend.applyConfigSnapshot({ shopWhenBagSeedsSkipped: false, automation: { sell: false, sell_fruit_scope: 'both' } }, { accountId: id });
   const broadcasts = [];
   let revision = 0;
   const provider = require('../src/runtime/data-provider').createDataProvider({
@@ -608,6 +615,8 @@ test('the account sale controls publish the switch and scope together and retry 
       settings: form.localAutomationSettings.value, autoCodeRefresh: form.localAutoCodeRefresh.value,
       fertilizerOptions: [], fertilizerLandTypeOptions: [], onSave: form.saveAutomationSettings });
   } }), page.root);
+  // Another settings page saves a planting strategy after this automation form loaded.
+  backend.applyConfigSnapshot({ bagSeedSkip: [20533], shopWhenBagSeedsSkipped: true }, { accountId: id });
   await setSwitch(page, '自动卖果实', true);
   const control = findAll(page.root, node => node.tag === 'select' && node.props['aria-describedby'] === 'fruit-sale-scope-help')[0];
   control.props['onUpdate:modelValue']('normal');
@@ -632,4 +641,6 @@ test('the account sale controls publish the switch and scope together and retry 
   assert.deepEqual(notifications.at(-1), ['自动控制设置已保存', 'primary']);
   assert.deepEqual(broadcasts.filter(([sell]) => sell), [[true, 'normal']]);
   assert.equal(backend.getSellFruitScope(id), 'normal');
+  assert.equal(backend.getShopWhenBagSeedsSkipped(id), true, 'saving automation must preserve a newer planting choice');
+  assert.deepEqual(backend.getBagSeedSkip(id), [20533]);
 });
