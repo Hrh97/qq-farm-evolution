@@ -1911,7 +1911,7 @@ function service() {
 }
 let automationAdmission;
 let automationWake;
-module.exports = { createRanchService, planIdentity, sumItems,
+module.exports = { createRanchService, planIdentity, sumItems, STEAL_VISIT_CALLS,
   runRanchFriendTask: (...args) => service().runFriendTask(...args),
   runRanchOwnTask: (...args) => service().runOwnTask(...args),
   bindRanchAutomation: (callback, wake, farmStealRunning) => {

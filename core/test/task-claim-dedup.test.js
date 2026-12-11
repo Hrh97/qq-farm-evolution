@@ -101,6 +101,7 @@ function installHarness(opts = {}) {
   require.cache[PATHS.scheduler] = { exports: { createScheduler: () => ({
     clearAll: () => timers.clear(),
     setTimeoutTask: (name, delay, fn) => timers.set(name, { delay, fn }),
+    setIntervalTask: (name, delay, fn) => timers.set(name, { delay, fn, interval: true }),
     bindTimeoutTask: (name, fn) => bound.set(name, fn),
   }) } };
   require.cache[PATHS.utils] = { exports: Object.assign({}, realUtils, {

@@ -145,7 +145,11 @@ test('farm and ranch roster reads reserve separate shares at the physical transp
   const ticket = admit('farm');
   assert.equal(admit('ranch').reason, 'budget_friend');
   governor.recordSent('other', 'read', true, at);
-  assert.equal(admit('ranch').reason, 'budget_total');
+  // 本地定制（3553d95）：好友请求不与自己农场的高频操作共享 total 预算，
+  // 所以 total 被填满时好友链路的拦截原因仍是好友预算上限，而不是 budget_total；
+  // total 硬预算对非好友请求照常生效（下面这条就是它的证据）。
+  assert.equal(admit('ranch').reason, 'budget_friend');
+  assert.equal(governor.checkRequest('other', 'read', at, {}).reason, 'budget_total');
   ticket.release();
   governor.resetForTest();
 });

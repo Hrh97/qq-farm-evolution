@@ -10,7 +10,7 @@ const pause = value => store.applyConfigSnapshot({ friendQuietHours: { idleProte
 test('the actual task push and named debounce retain pending work while manual quiet is active', async () => {
   const names = ['../src/utils/network', '../src/services/scheduler', '../src/services/task'].map(require.resolve);
   const old = names.map(name => [name, require.cache[name]]); const tasks = new Map(); const events = new EventEmitter(); const sent = [];
-  const scheduler = { clearAll: () => tasks.clear(), setTimeoutTask: (name, delay, fn) => { tasks.set(name, { delay, fn }); }, bindTimeoutTask() {} };
+  const scheduler = { clearAll: () => tasks.clear(), setTimeoutTask: (name, delay, fn) => { tasks.set(name, { delay, fn }); }, setIntervalTask: (name, delay, fn) => { tasks.set(name, { delay, fn, interval: true }); }, bindTimeoutTask() {} };
   require.cache[names[0]] = { exports: { isConnected: () => true, networkEvents: events, sendMsgAsync: async (_s, method) => {
     sent.push(method); const type = { ClaimTaskReward: 'ClaimTaskRewardReply', ClaimAllRewardsV2: 'ClaimAllRewardsV2Reply', Bag: 'BagReply' }[method];
     assert.ok(type, method); return { body: types[type].encode({}).finish() };

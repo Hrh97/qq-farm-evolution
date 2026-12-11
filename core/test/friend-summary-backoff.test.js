@@ -802,14 +802,17 @@ test('real governor and sendMsgAsync marker constructor preserve method/total ha
   assert.equal(state.actualSends.length, 0); assert.equal(sender.timers.size, 0);
   governor.resetForTest();
   for (let i = 0; i < governor.TOTAL_LIMIT; i++) governor.recordSent('synthetic.Service', `Method${  i}`, true, h.clock.now);
-  try { await sender.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0)); } catch (error) { err = error; }
+  // 本地定制（3553d95）：好友请求不与自己农场的高频操作共享 total 预算，
+  // 所以「total 打满后普通请求被拦」要用非好友请求验证；好友链路的隔离契约
+  // 由 request-governor.test.js 的 'friend requests bypass a saturated total budget' 锁定。
+  try { await sender.send('synthetic.Service', 'Method0', Buffer.alloc(0)); } catch (error) { err = error; }
   assert.equal(err.governedReason, 'budget_total');
   assert.deepEqual(h.aggregation.getGovernedRejectionInfo(err), { reason: 'budget_total' });
   assert.equal(state.actualSends.length, 0);
   governor.setUrgentMode(true, h.clock.now + 10000);
   await sender.send('gamepb.visitpb.VisitService', 'Enter', Buffer.alloc(0));
   assert.deepEqual(state.actualSends, ['Enter']);
-  await assert.rejects(sender.send('gamepb.friendpb.FriendService', 'GetAll', Buffer.alloc(0)), /budget_total/);
+  await assert.rejects(sender.send('synthetic.Service', 'Method0', Buffer.alloc(0)), /budget_total/);
   assert.deepEqual(state.actualSends, ['Enter'], 'urgent allowance belongs only to established target methods');
   assert.equal(sender.timers.size, 0);
   governor.resetForTest();

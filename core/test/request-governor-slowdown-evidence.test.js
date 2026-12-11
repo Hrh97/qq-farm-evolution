@@ -334,7 +334,9 @@ test('core 准入：降速期间 Harvest/Steal/Enter/AllLands 照常允许，白
     assert.equal(enter.reason, 'ok');
     const lands = governor.checkRequest('gamepb.plantpb.PlantService', 'AllLands', T0 + 15_000);
     assert.equal(lands.allowed, true);
-    assert.equal(lands.reason, 'ok');
+    // AllLands 属本地关键低频只读巡查豁免（afb3521）：预算打满也不被硬拦，
+    // 放行原因记为 critical_poll（仍照常 recordSent 计入画像）。
+    assert.equal(lands.reason, 'critical_poll');
     // 防封兜底白名单保持。
     assert.equal(governor.checkRequest('gamepb.userpb.UserService', 'Heartbeat', T0 + 15_000).reason, 'whitelist');
     assert.equal(governor.checkRequest('gamepb.gatepb.GateService', 'Login', T0 + 15_000).reason, 'whitelist');

@@ -128,7 +128,7 @@ function compileSfcModule(absPath, resolve) {
 
 // ===== 自定义渲染器节点树（既有模式）=====
 function makeNode(tag) {
-  return { tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null, addEventListener() {}, removeEventListener() {}, get options() { return this.children.filter(n => n.tag === 'option'); } };
+  return { tag, tagName: String(tag).toUpperCase(), children: [], props: {}, text: '', parent: null, addEventListener() {}, removeEventListener() {}, getRootNode() { return null; }, get options() { return this.children.filter(n => n.tag === 'option'); } };
 }
 const nodeOps = {
   createElement: tag => makeNode(tag),
@@ -204,6 +204,12 @@ async function waitFor(predicate, label, rounds = 60) {
 }
 globalThis.document = globalThis.document || { activeElement: null };
 globalThis.window = globalThis.window || { prompt: () => null };
+// runtime-dom 的 v-model 更新钩子会做 `rootNode instanceof Document/ShadowRoot` 判断；
+// 这两个浏览器全局在 Node 里不存在，缺定义会抛 ReferenceError 并中断整棵树的 patch，
+// 组件停在旧渲染状态（表现为断言读到上一次的文案）。这里补最小宿主垫片：
+// 节点不返回 Document/ShadowRoot 实例，判断自然落到 false 分支。
+globalThis.Document = globalThis.Document || class Document {};
+globalThis.ShadowRoot = globalThis.ShadowRoot || class ShadowRoot {};
 
 // ===== 整套收尾（成功与失败路径都执行）：卸载仍挂载的页面（卸载即释放该页在飞读取
 // 与到期计时）、最终复核候选源码内容与权限、删除隔离运行数据目录。

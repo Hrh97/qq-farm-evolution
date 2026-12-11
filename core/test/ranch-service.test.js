@@ -23,8 +23,8 @@ process.env.FARM_LOG_DIR = fixturePath('logs');
 process.env.FARM_SESSION_LOG_DIR = fixturePath('session-logs');
 const codec = require('../src/services/ranch-codec');
 const { encode, decode } = require('../src/runtime/session-codec');
-const { createRanchService } = require('../src/services/ranch-service');
-const { createGameSceneCoordinator } = require('../src/runtime/game-scene-coordinator');
+const { createRanchService, STEAL_VISIT_CALLS } = require('../src/services/ranch-service');
+const { createGameSceneCoordinator, sceneAdmission } = require('../src/runtime/game-scene-coordinator');
 test.after(() => {
   // Run after the daily-feedback exit flush, which can otherwise recreate the fixture directory.
   process.once('exit', () => {
@@ -787,6 +787,21 @@ function friendRotationFixture() {
   return f;
 }
 
+// 反推「刚好被场景准入挡下」的窗口占用：预留算法（本地按剩余额度自适应，
+// 上游是固定 +8）变化时不必改测试，只要准入仍以同一套规则判定，
+// 「预算不足时不发好友请求」这个意图就被锁住。
+// 取「最后一个还能放行的窗口 +1」，即被挡下的最紧一档，
+// 避免把用例退化成「额度彻底耗尽」的平凡场景。
+function budgetBusyWindowCount(totalLimit, perMethodLimit, calls) {
+  const profileOf = windowCount => ({ totalLimit, perMethodLimit, windowCount, top: [] });
+  let lastAllowed = -1;
+  for (let windowCount = 0; windowCount <= totalLimit; windowCount++) {
+    if (sceneAdmission(profileOf(windowCount), calls, 3).allowed) lastAllowed = windowCount;
+    else if (lastAllowed >= 0) return windowCount;
+  }
+  throw new Error('未找到被准入拒绝的窗口占用');
+}
+
 test('fresh flagged friends rotate across service replacement and deferrals', async () => {
   const f = friendRotationFixture();
   await setOnlyAutomation(f, { friendSteal: true, intervalMinutes: 2 });
@@ -804,7 +819,10 @@ test('fresh flagged friends rotate across service replacement and deferrals', as
   assert.equal((await f.service.automate('steal')).code, 'RANCH_FARM_PRIORITY');
   f.advance(30000);
   f.farmPriority = false;
-  f.sceneWindowCount = 66;
+  // 预算门槛不再硬编码：本地把固定 +8 预留改成按剩余额度自适应（见 sceneAdmission），
+  // 准入边界随预留变化。这里从 sceneAdmission 反推「刚好被预算挡下」的窗口占用，
+  // 锁定「预算不足时不发任何好友请求」这个意图本身，而不是某次预留算法的数值。
+  f.sceneWindowCount = budgetBusyWindowCount(80, 30, STEAL_VISIT_CALLS);
   assert.equal((await f.service.automate('steal')).code, 'RANCH_BUDGET_BUSY');
   assert.deepEqual(f.friendVisits, ['73', '75']);
   assert.equal(f.scene.snapshot().scene, 1);

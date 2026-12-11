@@ -467,7 +467,10 @@ test('governor keeps hard blocks while urgent, HOT and own-harvest chains pass',
   assert.equal(governor.checkRequest(VISIT_SVC, 'Enter', now).allowed, true);
   assert.equal(governor.checkRequest(PLANT_SVC, 'AllLands', now).allowed, true);
   for (let i = 0; i < 40; i++) governor.recordSent(VISIT_SVC, 'Enter', true, now);
-  assert.equal(governor.checkRequest(PLANT_SVC, 'AllLands', now).reason, 'budget_total');
+  // AllLands 属本地关键低频只读巡查豁免（afb3521），预算打满也不被硬拦，
+  // 所以「total 打满后普通请求被拦」要用一个非豁免方法验证。
+  assert.equal(governor.checkRequest(PLANT_SVC, 'AllLands', now).reason, 'critical_poll');
+  assert.equal(governor.checkRequest(PLANT_SVC, 'RemovePlant', now).reason, 'budget_total');
   const slowed = freshGovernor();
   for (let i = 0; i < 12; i++) slowed.recordSent(PLANT_SVC, 'Plant', false, now);
   assert.equal(slowed.getBreakerState(now + 1).active, true); // 普通降速生效
