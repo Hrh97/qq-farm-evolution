@@ -2,8 +2,6 @@
 // Persistent-session async operation tracking.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  getBag = require('./business-state').wrapBusinessFunction('services/warehouse.js:getBag', getBag);
-  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   getBagForPanel = require('./business-state').wrapBusinessFunction('services/warehouse.js:getBagForPanel', getBagForPanel);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   sellItems = require('./business-state').wrapBusinessFunction('services/warehouse.js:sellItems', sellItems);
@@ -56,6 +54,8 @@ const { toLong, toNum, log, logWarn, sleep } = require('../utils/utils');
 const { SEED_GIFT_PACK_IDS, collectSeedGiftPayloads } = require('./seed-gift-packs');
 const { NORMAL_FERTILIZER_ITEM_HOURS, ORGANIC_FERTILIZER_ITEM_HOURS } = require('../config/fertilizer-item-hours');
 const { updateStatusGold } = require('./status');
+const { reconcileGold } = require('./wallet-reconciliation');
+const { isGoldItem, isExperienceItem } = require('./item-amounts');
 const { auditBagSeedCoverage } = require('./seed-catalog-audit');
 
 // ---- 常量 ----
@@ -109,79 +109,15 @@ function getDateKey() {
   return `${year}-${month}-${day}`;
 }
 
-// ---- RPC 调用 ----
+const { getBag, getBagItems, inspectBagItemShows, bagShowStates } = require('./bag-reader');
+const { createPanelCache } = require('./commerce-panels');
 
-// 观察既有 field 100 的结构；没有经过 schema 核实的文字不能自动变成种子。
-const { inspectBagItemShows } = require('./bag-item-evidence');
-const bagShowStates = new Map();
-
-function observeUnknownBagItems(rawBody, reply) {
-  const unknownIds = new Set(getBagItems(reply)
-    .map(item => toNum(item.id)).filter(id => id > 0 && !getItemById(id)));
-  const observations = inspectBagItemShows(rawBody, unknownIds);
-  for (const [id, evidence] of observations) {
-    const signature = JSON.stringify(evidence);
-    if (bagShowStates.get(id) === signature) continue;
-    if (bagShowStates.size >= 200 && !bagShowStates.has(id)) continue;
-    bagShowStates.set(id, signature);
-    log('仓库', `背包物品 ${id} 展示字段观察: ${evidence.state}`, {
-      module: 'warehouse', event: 'bag_item_show_evidence', itemId: id,
-      result: evidence.state, showBytes: evidence.showBytes, fields: evidence.fields,
-    });
-  }
-}
-
-async function getBag(timeout) {
-  const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
-  const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request, timeout);
-  const reply = types.BagReply.decode(body);
-  observeUnknownBagItems(body, reply);
-  return reply;
-}
-
-// ---- 面板背包读取缓存（下游刷新不穿透腾讯上游） ----
-// 面板 Dashboard(10s)/Settings(15s)/BagPanel(60s) 固定轮询 /api/bag 与
-// /api/bag/seeds；无缓存时每次直发 ItemService.Bag（日志实测为亚毫秒稳定
-// 固定间隔，属机器指纹）。语义与 interact.js 相同：60s 成功缓存 + 在途合并
-// + 60s 失败冷却；Sell/Use/BatchUse 成功后失效。只供面板读路径使用，
-// 种植（getBagSeeds）与农场决策仍走无缓存的 getBag()。
+// Only dashboard inventory and the seed picker may reuse a completed read.
 const BAG_PANEL_CACHE_MS = 60 * 1000;
-let panelBagCache = null;
-let panelBagCacheAt = 0;
-let panelBagInFlight = null;
-let panelBagRetryAfter = 0;
+const panelBag = createPanelCache('背包读取冷却中，请稍后再试', '背包已更新，请刷新');
 
 async function getBagForPanel() {
-  const now = Date.now();
-  if (panelBagCache && now - panelBagCacheAt < BAG_PANEL_CACHE_MS) {
-    return panelBagCache;
-  }
-  if (panelBagInFlight) return panelBagInFlight;
-  if (now < panelBagRetryAfter) {
-    throw new Error('背包读取冷却中，请稍后再试');
-  }
-  const pending = (async () => {
-    try {
-      const bag = await getBag();
-      if (panelBagInFlight === pending) {
-        panelBagCache = bag;
-        panelBagCacheAt = Date.now();
-        panelBagRetryAfter = 0;
-      }
-      return bag;
-    } catch (err) {
-      if (panelBagInFlight === pending) {
-        panelBagRetryAfter = Date.now() + BAG_PANEL_CACHE_MS;
-      }
-      throw err;
-    }
-  })();
-  panelBagInFlight = pending;
-  try {
-    return await pending;
-  } finally {
-    if (panelBagInFlight === pending) panelBagInFlight = null;
-  }
+  return panelBag.read('inventory', require('./commerce-ledger').ownership(), BAG_PANEL_CACHE_MS, getBag);
 }
 
 // ---- 自动化扫描用的短期背包缓存 ----
@@ -219,11 +155,7 @@ async function getBagForAutomation() {
 }
 
 function invalidatePanelBagCache() {
-  panelBagCache = null;
-  panelBagCacheAt = 0;
-  panelBagRetryAfter = 0;
-  // 在途读取也解除引用：其完成体检查 inFlight === pending 失败，不会写回旧数据
-  panelBagInFlight = null;
+  panelBag.clear();
   // 自动化扫描缓存同样失效：背包刚被改动，读到的数量不再可信。
   automationBagCache = null;
   automationBagCacheAt = 0;
@@ -251,7 +183,14 @@ function toSellItem(raw, exactMaterial = false) {
   return item;
 }
 
+const { isRanchCanBalance } = require('../config/ranch-cans');
+
 function assertBagItemActionable(itemId) {
+  if (Object.hasOwn(require('./friend-item-catalog.json'), String(itemId)))
+    throw new Error('互动道具请在好友页指定目标农场');
+  if (isRanchCanBalance(itemId)) {
+    throw Object.assign(new Error('牧场罐头容器是时长余额，请在牧场使用'), { code: 'BAG_BALANCE_ONLY' });
+  }
   if (getItemById(itemId)?.catalogOnly) {
     throw Object.assign(new Error('该物品仅用于目录展示，暂无背包操作'), { code: 'BAG_ITEM_CATALOG_ONLY' });
   }
@@ -259,22 +198,21 @@ function assertBagItemActionable(itemId) {
 
 async function sellItems(items, guard, automaticScope) {
   for (const item of items) assertBagItemActionable(item?.id);
-  const materials = require('../gameConfig/MilkTeaActivity.json').recipes;
-  const includesMaterials = items.some(item => materials.some(row => row.fruitItemId > 0 && row.fruitItemId === toNum(item?.id)));
+  const materialIds = require('../gameConfig/MilkTeaActivity.json').fruitItemIds;
+  const includesMaterials = items.some(item => materialIds.includes(toNum(item?.id)));
   // Guarded sales invalidate the cache only while their connection still owns the operation.
   const send = guard
-    ? () => guard(() => sendSellItems(items, includesMaterials, false, automaticScope))
-    : () => sendSellItems(items, includesMaterials);
+    ? () => guard(() => sendSellItems(items, materialIds, false, automaticScope))
+    : () => sendSellItems(items, materialIds);
   if (includesMaterials) {
     return require('./milk-tea-activity').withMilkTeaMaterialSale(items, send);
   }
   return send();
 }
 
-async function sendSellItems(items, exactMaterials = false, invalidateCache = true, automaticScope) {
-  const materialIds = exactMaterials ? new Set(require('../gameConfig/MilkTeaActivity.json').recipes.map(row => row.fruitItemId).filter(id => id > 0)) : null;
+async function sendSellItems(items, materialIds, invalidateCache = true, automaticScope) {
   const request = types.SellRequest.encode(
-    types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds?.has(toNum(item?.id)) === true)) })
+    types.SellRequest.create({ items: items.map(item => toSellItem(item, materialIds.includes(toNum(item?.id)))) })
   ).finish();
   const { body } = automaticScope === undefined
     ? await sendMsgAsync('gamepb.itempb.ItemService', 'Sell', request)
@@ -287,7 +225,7 @@ async function sendSellItems(items, exactMaterials = false, invalidateCache = tr
  * 使用背包物品。官方请求要求携带物品 UID；未显式传入时从背包查找。
  */
 async function useItem(itemId, count = 1, uid = 0) {
-  const { decimalOf, assertPositiveInt } = require('./manual-commerce');
+  const { decimalOf, assertPositiveInt } = require('./commerce-ledger');
   const idText = assertPositiveInt(itemId, '物品编号');
   assertBagItemActionable(idText);
   const countText = assertPositiveInt(count, '使用数量');
@@ -317,7 +255,7 @@ async function useItem(itemId, count = 1, uid = 0) {
 }
 
 async function batchUseItems(entries) {
-  const { decimalOf, assertPositiveInt } = require('./manual-commerce');
+  const { decimalOf, assertPositiveInt } = require('./commerce-ledger');
   const items = (entries || []).map((e) => {
     const uid = decimalOf(e.uid ?? 0);
     if (!uid) throw new Error('物品 UID 必须为精确的非负64位整数');
@@ -352,16 +290,6 @@ function isActivitySeedInfo(info) {
 }
 
 /**
- * 从背包回复中提取物品列表
- */
-function getBagItems(reply) {
-  if (reply && reply.item_bag && reply.item_bag.items && reply.item_bag.items.length) {
-    return reply.item_bag.items;
-  }
-  return reply && reply.items ? reply.items : [];
-}
-
-/**
  * 判断是否为化肥相关物品
  */
 function isFertilizerRelatedItemId(itemId) {
@@ -376,9 +304,6 @@ function isFertilizerRelatedItemId(itemId) {
   return interactionType === 'fertilizer' || interactionType === 'fertilizerpro';
 }
 
-/**
- * 从背包物品中收集化肥类物品的使用负载
- */
 function collectFertilizerUsePayload(items) {
   const map = new Map();
   for (const item of items || []) {
@@ -391,9 +316,6 @@ function collectFertilizerUsePayload(items) {
   return Array.from(map.entries()).map(([id, count]) => ({ id, count }));
 }
 
-/**
- * 从背包物品计算化肥容器剩余时间（小时）
- */
 function getContainerHoursFromBagItems(items) {
   let normal = 0;
   let organic = 0;
@@ -433,22 +355,6 @@ function getFertilizerItemTypeAndHours(itemId) {
 
   return { type: 'other', perItemHours: 0 };
 }
-
-/**
- * 判断是否为容器已满错误
- */
-function isFertilizerContainerFullError(err) {
-  const msg = String(err && err.message || '');
-  return (
-    msg.includes('code=1003002') ||
-    msg.includes('普通化肥容器已达到上限') ||
-    msg.includes('普通化肥容器已满') ||
-    msg.includes('有机化肥容器已达到上限') ||
-    msg.includes('有机化肥容器已满')
-  );
-}
-
-// ---- 自动使用化肥 ----
 
 async function autoOpenFertilizerGiftPacks() {
   try {
@@ -512,22 +418,17 @@ async function autoOpenFertilizerGiftPacks() {
       await sleep(100);
     }
 
-    if (totalUsed > 0) {
+    const used = totalUsed;
+    if (used > 0) {
       fertilizerGiftDoneDateKey = getDateKey();
       fertilizerGiftLastOpenAt = Date.now();
-      log('仓库', `自动使用化肥类道具 x${totalUsed}${usedLabels.length ? ` [${usedLabels.join('，')}]` : ''}`, {
-        module: 'warehouse', event: '开启化肥礼包', result: 'ok', count: totalUsed,
+      log('仓库', `自动使用化肥类道具 x${used}`, {
+        module: 'warehouse', event: '开启化肥礼包', result: 'ok', count: used,
       });
-    } else {
-      require('./automation-observability').logAutomationQuery('fertilizer', attempted > 0
-        ? '化肥使用结果尚未确认，请按后续背包状态核对'
-        : '化肥查询完成：容器余量或道具条件不满足，本轮未填充');
     }
-
-    return totalUsed;
+    return used;
   } catch (err) {
-    if (isFertilizerContainerFullError(err)) return 0;
-    logWarn('仓库', `开启化肥礼包失败: ${err.message}`, {
+    if (err.code !== 'COMMERCE_BUSY') logWarn('仓库', '化肥填充暂缓，等待下次背包核对', {
       module: 'warehouse', event: '开启化肥礼包', result: 'error',
     });
     return 0;
@@ -590,7 +491,7 @@ async function openSeedGiftPacksSilently() {
 function getGoldFromItems(items) {
   for (const item of items || []) {
     const id = toNum(item.id);
-    if (id === 1001 || id === 500001) {
+    if (isGoldItem(id)) {
       const count = toNum(item.count);
       if (count > 0) return count;
     }
@@ -635,8 +536,8 @@ async function getCurrentTotalsFromBag() {
   for (const item of items) {
     const id = toNum(item.id);
     const count = toNum(item.count);
-    if (id === 1001 || id === 500001) gold = count;
-    if (id === 1002 || id === 500002) exp = count;
+    if (isGoldItem(id)) gold = count;
+    if (isExperienceItem(id)) exp = count;
   }
   return { gold, exp };
 }
@@ -672,8 +573,9 @@ async function getBagDetail() {
     let name = info && info.name ? String(info.name) : serverShowName;
     let category = 'item';
 
-    if (id === 1001 || id === 500001) { name = '金币'; category = 'gold'; }
-    else if (id === 1002 || id === 500002) { name = '经验'; category = 'exp'; }
+    if (isGoldItem(id)) { name = '金币'; category = 'gold'; }
+    else if (id === 1002) { name = '点券'; category = 'coupon'; }
+    else if (isExperienceItem(id)) { name = name || '经验'; category = 'exp'; }
     else if (getPlantByFruitId(id)) {
       if (!name) name = `${getFruitName(id)  }果实`;
       category = 'fruit';
@@ -690,7 +592,7 @@ async function getBagDetail() {
     if (!name) name = `物品${  id}`;
 
     const interactionType = info && info.interaction_type ? String(info.interaction_type) : '';
-    const catalogOnly = info?.catalogOnly === true;
+    const catalogOnly = info?.catalogOnly === true || isRanchCanBalance(id);
     const priceInfo = catalogOnly ? undefined : info;
     const priceId = Number(priceInfo?.price_id) || 0;
     const directSell = String(priceInfo?.sells || '').match(/^(\d+):(\d+)$/);
@@ -699,7 +601,7 @@ async function getBagDetail() {
     const priceDec = directSell ? directSell[2] : String(priceInfo?.price ?? 0);
     const priceUnit =
       effectivePriceId === 1005 ? '金豆豆' :
-      effectivePriceId === 200 ? '点券' : '金';
+      effectivePriceId === 1002 || effectivePriceId === 200 ? '点券' : '金';
 
     if (!merged.has(id)) {
       merged.set(id, {
@@ -732,7 +634,8 @@ async function getBagDetail() {
     }
   }
 
-  const { bagItemQuote, quoteFingerprint, bagSalePanelState, saleHolds } = require('./manual-commerce');
+  const { bagItemQuote, bagSalePanelState, saleHolds } = require('./bag-sale');
+  const { quoteFingerprint } = require('./commerce-ledger');
   const journal = bagSalePanelState();
   for (const item of merged.values()) {
     const quote = bagItemQuote(item.id, originalItems, journal.saleReviews?.[item.id]);
@@ -785,8 +688,8 @@ async function sellAllFruits() {
   if (automaticSaleInFlight) return automaticSaleInFlight;
   const scope = getActiveFruitSaleScope();
   if (!scope) return;
-  const { withAutomaticBagSale } = require('./manual-commerce');
-  automaticSaleInFlight = withAutomaticBagSale(sale => runAutomaticFruitSale(sale, scope))
+  const { withAutomaticBagSale } = require('./bag-sale');
+  automaticSaleInFlight = withAutomaticBagSale(sale => runAutomaticFruitSale(sale, scope), getBag)
     .catch(err => {
       if (err.code !== 'COMMERCE_BUSY' && err.code !== 'COMMERCE_OWNER') logWarn('仓库', `出售失败: ${err.message}`);
     })
@@ -795,7 +698,8 @@ async function sellAllFruits() {
 }
 
 async function runAutomaticFruitSale(sale, scope) {
-  const { decimalOf, getSaleQualification } = require('./manual-commerce');
+  const { decimalOf } = require('./commerce-ledger');
+  const { getSaleQualification } = require('./bag-sale');
   const canSell = () => sale.valid() && getActiveFruitSaleScope() === scope;
   const assertCanSell = () => {
     if (canSell()) return;
@@ -822,7 +726,7 @@ async function runAutomaticFruitSale(sale, scope) {
       continue;
     }
     const info = getItemById(Number(id));
-    if (!count || count === '0' || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
+    if (!count || count === '0' || isRanchCanBalance(id) || info?.catalogOnly || info?.auto_sell === false || (info?.sell_cond && !info.sells)) continue;
     const golden = isGoldenFruitItem(id, info);
     if (golden) {
       if (scope === 'normal' || !info || info.sell_cond) continue;
@@ -906,12 +810,13 @@ async function runAutomaticFruitSale(sale, scope) {
 
   // 等待金币更新
   let finalGold = prevGold;
-  const startWait = Date.now();
-  while (soldOrdinaryFruit && !interrupted && canSell() && Date.now() - startWait < 3000) {
-    const state = getUserState();
-    const stateGold = state && state.gold ? state.gold : finalGold;
-    if (stateGold !== prevGold) { finalGold = stateGold; break; }
-    await sleep(200);
+  if (soldOrdinaryFruit && !interrupted) {
+    const deadline = Date.now() + 3000;
+    for (let remaining = 15; remaining > 0 && canSell() && Date.now() < deadline; remaining--) {
+      const stateGold = Number(getUserState()?.gold ?? prevGold);
+      if (stateGold !== prevGold) { finalGold = stateGold; break; }
+      await sleep(200);
+    }
   }
 
   if (!sale.valid()) return;
@@ -931,7 +836,8 @@ async function runAutomaticFruitSale(sale, scope) {
   }
 
   if (!sale.valid()) return;
-  const totalGoldGain = Math.max(totalGoldFromReply, goldByState, bagGoldGain);
+  // A concurrent grant must not be attributed to a sale with a known receipt.
+  const totalGoldGain = totalGoldFromReply || Math.max(goldByState, bagGoldGain);
 
   // 若状态未更新但出售有响应，手动修正状态
   if (!interrupted && canSell() && goldByState <= 0 && totalGoldGain > 0) {
@@ -939,8 +845,7 @@ async function runAutomaticFruitSale(sale, scope) {
     if (state) {
       if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
         require('../utils/network').correctSessionWallet('saleFallback', { previousGold: prevGold, gain: totalGoldGain });
-      } else {
-        state.gold = Number(state.gold || 0) + totalGoldGain;
+      } else if (reconcileGold(state, prevGold, totalGoldGain)) {
         updateStatusGold(state.gold);
       }
     }
@@ -1147,18 +1052,17 @@ module.exports = {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
-  registerDataState('services/warehouse.js', () => ({ fertilizerGiftDoneDateKey, fertilizerGiftLastOpenAt, bagShowStates, panelBagCache, panelBagCacheAt, panelBagRetryAfter, lastUnclassifiedSignature, lastUnclassifiedReportedIds, lastFallbackSeedSignature, lastFallbackSeedReportedIds }), value => {
+  registerDataState('services/warehouse.js', () => ({ fertilizerGiftDoneDateKey, fertilizerGiftLastOpenAt, bagShowStates, lastUnclassifiedSignature, lastUnclassifiedReportedIds, lastFallbackSeedSignature, lastFallbackSeedReportedIds }), value => {
       fertilizerGiftDoneDateKey = value.fertilizerGiftDoneDateKey;
       fertilizerGiftLastOpenAt = value.fertilizerGiftLastOpenAt;
       restoreContainer(bagShowStates, value.bagShowStates);
-      panelBagCache = value.panelBagCache;
-      panelBagCacheAt = value.panelBagCacheAt;
-      panelBagRetryAfter = value.panelBagRetryAfter;
+      // Never reuse a former worker's inventory without its live connection.
+      invalidatePanelBagCache();
       const previousIds = new Set(value.lastUnclassifiedSignature.split(',').map(Number)
         .filter(id => Number.isFinite(id) && id > 0));
       lastUnclassifiedSignature = sampleUnclassifiedIds(previousIds).join(',');
       restoreContainer(lastUnclassifiedReportedIds, value.lastUnclassifiedReportedIds);
       lastFallbackSeedSignature = value.lastFallbackSeedSignature;
       restoreContainer(lastFallbackSeedReportedIds, value.lastFallbackSeedReportedIds);
-  }, { idle: () => !panelBagInFlight, });
+  }, { idle: panelBag.idle, });
 }

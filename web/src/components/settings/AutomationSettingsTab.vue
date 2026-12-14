@@ -13,6 +13,7 @@ interface AutomationSettings {
     harvest: boolean
     plant: boolean
     dog_auto_feed?: boolean
+    dog_auto_supply?: boolean
     task: boolean
     sell: boolean
     sell_fruit_scope: SellFruitScope
@@ -146,7 +147,15 @@ const mysteryShopSettingsVisible = ref(false)
         <BaseSwitch v-model="settings.automation.harvest" label="自动收菜" />
         <BaseSwitch v-model="settings.automation.plant" label="自动种菜" />
         <BaseSwitch v-model="settings.automation.task" label="自动做任务" />
-        <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
+        <div class="min-w-0 space-y-2">
+          <BaseSwitch v-model="settings.automation.dog_auto_feed" label="自动喂狗（护卫不足 6 小时补 1 份背包狗粮）" />
+          <div v-if="settings.automation.dog_auto_feed" class="rounded-xl bg-amber-50 p-3 dark:bg-amber-900/20">
+            <BaseSwitch v-model="settings.automation.dog_auto_supply" label="无粮时用点券补购狗粮礼包" />
+            <p class="mt-1 text-xs text-amber-900 leading-relaxed dark:text-amber-200">
+              仅在护卫不足 6 小时且三种狗粮均用完时补购，每天最多 1 包，最多 33 点券，不使用钻石。
+            </p>
+          </div>
+        </div>
         <div class="min-w-0">
           <BaseSwitch v-model="settings.automation.sell" label="自动卖果实" />
           <label v-if="settings.automation.sell" class="mt-2 block text-sm text-gray-700 dark:text-gray-200">
@@ -154,7 +163,7 @@ const mysteryShopSettingsVisible = ref(false)
             <select
               v-model="settings.automation.sell_fruit_scope"
               aria-describedby="fruit-sale-scope-help"
-              class="mt-1 min-h-11 w-full rounded-md border border-gray-300 bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
+              class="mt-1 min-h-11 w-full border border-gray-300 rounded-md bg-white px-2 dark:border-gray-600 dark:bg-gray-800"
             >
               <option value="normal">仅普通果实</option>
               <option value="golden">仅黄金果实</option>
@@ -274,7 +283,7 @@ const mysteryShopSettingsVisible = ref(false)
             </div>
             <p class="text-xs text-gray-500 dark:text-gray-400">
               <span class="text-amber-700 font-semibold dark:text-amber-300">仅微信账号可用。</span>
-              微信登录凭据会持续检查，并按服务端有效期决定续期，在线时不会换 Code、不会重启。本开关只控制真实断线后的自动换 Code 与重登；QQ 账号会跳过。
+              短时断线会先由连接自动重试。开启后，微信账号在连接重试耗尽或被顶号时可以自动换 Code 重登。长凭据仍按有效期续期，QQ 账号只走连接重试。
             </p>
           </div>
 

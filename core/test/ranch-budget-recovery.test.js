@@ -191,9 +191,11 @@ test('C1 自动化背包读取走短 TTL 缓存，且与面板缓存分开', () 
 
 test('C2 自动化缓存不改变面板缓存语义（两者独立）', () => {
   const whSrc = fs.readFileSync(path.join(repo, 'core/src/services/warehouse.js'), 'utf8');
-  // 面板缓存仍是 60s，自动化缓存是 5s，两者是两套独立变量
+  // 面板缓存仍是 60s，自动化缓存是 5s，两者是两套独立机制
   assert.ok(whSrc.includes('const BAG_PANEL_CACHE_MS = 60 * 1000'), '面板缓存窗口缺失');
   assert.ok(whSrc.includes('const AUTOMATION_BAG_CACHE_MS = 5 * 1000'), '自动化缓存窗口缺失');
   assert.ok(whSrc.includes('let automationBagCache = null;'), '自动化缓存变量缺失');
-  assert.ok(whSrc.includes('let panelBagCache = null;'), '面板缓存变量缺失');
+  // 上游把面板缓存抽到 commerce-panels 的 createPanelCache；仍是独立于自动化缓存的面板实例
+  assert.ok(whSrc.includes('createPanelCache('), '面板缓存实例缺失');
+  assert.ok(whSrc.includes('panelBag.read('), '面板缓存读取未走 panelBag');
 });

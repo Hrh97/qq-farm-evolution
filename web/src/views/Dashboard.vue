@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import api from '@/api'
 import AccountModal from '@/components/AccountModal.vue'
 import CheckCountdowns from '@/components/CheckCountdowns.vue'
+import DailyEarnings from '@/components/DailyEarnings.vue'
 import SessionRuntimeStatus from '@/components/SessionRuntimeStatus.vue'
+import FarmHeader from '@/components/overview/FarmHeader.vue'
+import RequestProfile from '@/components/overview/RequestProfile.vue'
+import ResourceBalances from '@/components/overview/ResourceBalances.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSelect from '@/components/ui/BaseSelect.vue'
@@ -16,7 +20,8 @@ import { useSettingStore } from '@/stores/setting'
 import { useStatusStore } from '@/stores/status'
 import { estimateLevelEta, formatLevelEta } from '@/utils/level-eta'
 import { useToastStore } from '@/stores/toast'
-import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, RANCH_LOG_EVENT_LABELS, getDailyEventCategory, matchesRuntimeLogFilter } from '@/utils/automation-observability'
+import { recoveryLabel } from '@/utils/accountRecovery'
+import { AUTOMATION_CATEGORY_LABELS, AUTOMATION_LOG_EVENT_GROUPS, getDailyEventCategory, matchesRuntimeLogFilter, RANCH_LOG_EVENT_LABELS } from '@/utils/automation-observability'
 import { formatDuration } from '@/utils/duration'
 import { formatCouponAmount, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
@@ -28,16 +33,16 @@ const settingStore = useSettingStore()
 const toastStore = useToastStore()
 
 const {
-  status,
+  status: rawStatus,
   logs: statusLogs,
   accountLogs: statusAccountLogs,
   realtimeConnected,
   currentStatusReady,
 } = storeToRefs(statusStore)
+const status = computed(() => currentStatusReady.value ? rawStatus.value : null)
 const { currentAccountId, currentAccount } = storeToRefs(accountStore)
 const reloginBusy = ref(false)
 const showReloginModal = ref(false)
-const toast = useToastStore()
 
 // UI 操作代次：新扫码取代进行中的直接重登反馈（账号锁/后台代次各自独立处理）
 let loginFlowSeq = 0
@@ -59,21 +64,21 @@ async function reloginFromHome() {
     if (superseded)
       return
     if (result.ok) {
-      toast.success(result.mode === 'existing_connection' ? '已恢复现有连接（未重新登录游戏）' : '已提交登录')
+      toastStore.success(result.mode === 'existing_connection' ? '已恢复现有连接（未重新登录游戏）' : '已提交登录')
       void Promise.allSettled([statusStore.fetchStatus(requestedAccountId), accountStore.fetchAccounts()])
       return
     }
     if (result.needScan === true)
       showReloginModal.value = true
     else
-      toast.error(result.error || '连接恢复尚未完成，请稍后重试')
+      toastStore.error(result.error || '连接恢复尚未完成，请稍后重试')
   }
   catch (error: any) {
     if (loginFlowSeq === flow && accountStore.currentAccount?.id === requestedAccountId) {
       if (error?.response?.data?.needScan === true)
         showReloginModal.value = true
       else
-        toast.error(error?.response?.data?.error || '暂时无法恢复连接，请稍后重试')
+        toastStore.error(error?.response?.data?.error || '暂时无法恢复连接，请稍后重试')
     }
   }
   finally {
@@ -112,14 +117,17 @@ async function onAccountSaved(savedAccountId?: string) {
   const isCurrentAccountSaved = !!savedId && savedId === String(accountStore.currentAccount?.id ?? '')
   // 先清当前账号旧状态再刷新列表：授权已保存落盘，列表刷新失败也不得把
   // 已保存当失败回滚显示（不重开 QR、不清别的账号）
-  if (isCurrentAccountSaved)
+  if (isCurrentAccountSaved) {
     statusStore.clearAccountScopedData()
+    bagStore.clearBag()
+    resetDashboardState()
+  }
   try {
     await accountStore.fetchAccounts()
   }
   catch { /* 账号列表刷新失败有界处理：缓存已清，等 realtime / 下次轮询补齐 */ }
-  if (isCurrentAccountSaved)
-    await refresh()
+  if (isCurrentAccountSaved && savedId === String(currentAccountId.value))
+    await Promise.allSettled([statusStore.fetchStatus(savedId), refresh()])
 }
 const { dashboardItems } = storeToRefs(bagStore)
 
@@ -142,18 +150,26 @@ const currentAccountDisconnected = computed(() =>
   currentStatusReady.value && !status.value?.connection?.connected,
 )
 
-const allLogs = computed(() => {
-  const sLogs = statusLogs.value || []
-  const aLogs = (statusAccountLogs.value || []).map((log: any) => ({
-    ts: new Date(log.time).getTime(),
-    time: log.time,
-    tag: log.action === 'Error' ? '错误' : '系统',
-    msg: log.reason ? `${log.msg} (${log.reason})` : log.msg,
-    isAccountLog: true, isWarn: log.action === 'Error',
-  }))
+const accountLogRows = computed(() => (statusAccountLogs.value || []).map((log: any) => ({
+  ts: new Date(log.time).getTime(),
+  time: log.time,
+  tag: log.action === 'Error' ? '错误' : '系统',
+  msg: log.reason ? `${log.msg} (${log.reason})` : log.msg,
+  isAccountLog: true,
+  isWarn: log.action === 'Error',
+})))
 
-  // 新日志在上、旧日志在下
-  const rows = [...sLogs, ...aLogs]
+// 同一秒可能有内容完全相同的多笔操作，插入新行时仍复用已有节点。
+const logKeys = new WeakMap<object, number>()
+let logSequence = 0
+function logRowKey(row: object) {
+  if (!logKeys.has(row))
+    logKeys.set(row, ++logSequence)
+  return logKeys.get(row)
+}
+
+const allLogs = computed(() => {
+  const rows = [...(statusLogs.value || []), ...accountLogRows.value]
   return (hasActiveLogFilter.value ? rows.filter(row => matchesRuntimeLogFilter(row, filter)) : rows)
     .sort((a: any, b: any) => b.ts - a.ts)
 })
@@ -226,31 +242,34 @@ const eventLabelMap: Record<string, string> = Object.fromEntries(
 )
 
 const displayName = computed(() => {
-  const account = accountStore.currentAccount
-  const gameName = status.value?.status?.name
-
-  if (gameName) {
-    if (account?.name)
-      return `${gameName} (${account.name})`
-    return gameName
-  }
-
-  if (currentAccountDisconnected.value) {
-    if (account) {
-      if (account.name && account.nick)
-        return `${account.nick} (${account.name})`
-      return account.name || account.nick || '未登录'
-    }
-    return '未登录'
-  }
-
-  if (account) {
-    if (account.name && account.nick)
-      return `${account.nick} (${account.name})`
-    return account.name || account.nick || '未命名'
-  }
-
-  return '未命名'
+  const account = currentAccount.value
+  const label = account?.name?.trim()
+  const name = String(status.value?.status?.name || account?.nick || '').trim()
+  if (label && name && name !== label)
+    return `${name} (${label})`
+  return name || label || (account ? '未命名' : '尚未选择账号')
+})
+const connected = computed(() => {
+  const account = currentAccount.value
+  if (!account || account.recovery || account.autoLogin === false || account.running === false)
+    return false
+  return status.value?.connection ? status.value.connection.connected === true : account.connected === true
+})
+const recoveryText = computed(() => !connected.value ? recoveryLabel(currentAccount.value) : '')
+const accountState = computed(() => {
+  if (!currentAccount.value)
+    return currentAccountId.value || accountStore.loading ? '加载账号中' : '暂无账号'
+  if (connected.value)
+    return '在线'
+  if (currentAccountNeedsRescan.value)
+    return '需要重新扫码'
+  if (currentAccount.value.autoLogin === false && !currentAccount.value.running)
+    return '已手动停用'
+  if (recoveryText.value)
+    return currentAccount.value.recovery?.state === 'retrying' ? '重连中' : '等待重连'
+  if (currentAccount.value.running === false)
+    return '已停止'
+  return currentStatusReady.value ? '离线' : '检查中'
 })
 
 const expRate = computed(() => {
@@ -345,7 +364,6 @@ const fertilizerNormal = computed(() => dashboardItems.value.find((item: any) =>
 const fertilizerOrganic = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 1012))
 const collectionNormal = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 3001))
 const collectionRare = computed(() => dashboardItems.value.find((item: any) => Number(item.id) === 3002))
-
 const localUptime = ref(0)
 const slowdownActive = ref(false)
 const slowdownRemainSec = ref(0)
@@ -361,36 +379,33 @@ interface WatchlistRipe {
   matured?: boolean
 }
 const watchlistRipe = ref<WatchlistRipe[]>([])
-let watchlistTicker = 0
-// 盯梢窗口分钟数（重点好友可配，默认 122）；inWindow 判断用它而不是写死
 const watchlistWindowMinutes = ref(1)
-
-// 服务端快照按 30s 推一次，这里本地每秒衰减 remainSec 保持平滑。
-// ripeAt 每次巡田会重估：未成熟期间后移的新估计不接受（保持倒计时单调
-// 递减），更早的（催熟/精确化）接受；成熟后新一轮照单收。
 const lastRipeAtByGid = new Map<number, number>()
-watch(watchlistRipe, (list) => {
+
+// 快照与计时器隔离。只对本轮仍在名单内的目标保留更早的有效成熟时间。
+function updateWatchlist(rows: WatchlistRipe[]) {
   const now = Date.now()
-  for (const item of list) {
-    const prevRipeAt = lastRipeAtByGid.get(item.gid) || 0
-    if (!item.matured && prevRipeAt > now && item.ripeAt > prevRipeAt)
-      item.ripeAt = prevRipeAt
-    else
-      lastRipeAtByGid.set(item.gid, item.ripeAt)
-    item.remainSec = item.ripeAt > 0 ? Math.max(0, Math.ceil((item.ripeAt - now) / 1000)) : 0
+  const current = new Set(rows.map(row => row.gid))
+  for (const gid of lastRipeAtByGid.keys()) {
+    if (!current.has(gid))
+      lastRipeAtByGid.delete(gid)
   }
-  clearInterval(watchlistTicker)
-  watchlistTicker = window.setInterval(() => {
-    for (const item of watchlistRipe.value) {
-      if (item.ripeAt > 0) {
-        item.remainSec = Math.max(0, Math.ceil((item.ripeAt - Date.now()) / 1000))
-        item.inWindow = item.remainSec <= watchlistWindowMinutes.value * 60
-        if (item.remainSec <= 0)
-          item.matured = true
-      }
-    }
-  }, 1000)
-})
+  watchlistRipe.value = rows.map((row) => {
+    const previous = lastRipeAtByGid.get(row.gid) || 0
+    const ripeAt = !row.matured && previous > now && row.ripeAt > previous ? previous : row.ripeAt
+    lastRipeAtByGid.set(row.gid, ripeAt)
+    return { ...row, ripeAt }
+  })
+  tickWatchlist(now)
+}
+
+function tickWatchlist(now: number) {
+  for (const row of watchlistRipe.value) {
+    row.remainSec = Math.max(0, Math.ceil((row.ripeAt - now) / 1000))
+    row.inWindow = row.remainSec <= watchlistWindowMinutes.value * 60
+    row.matured = row.remainSec <= 0
+  }
+}
 
 async function clearSlowdown() {
   if (!currentAccountId.value || slowdownClearing.value)
@@ -464,6 +479,7 @@ function getEventLabel(event: string) {
   return RANCH_LOG_EVENT_LABELS[event] || eventLabelMap[event] || event
 }
 
+// 化肥容器剩余时长：优先用后端已格式化的文本，否则按秒数折算小时
 function formatBucketTime(item: any) {
   if (!item)
     return '0.0h'
@@ -473,10 +489,10 @@ function formatBucketTime(item: any) {
 }
 
 function updateRuntimeCounters() {
-  if (currentAccountDisconnected.value)
+  if (!connected.value)
     return
   localUptime.value++
-
+  tickWatchlist(Date.now())
   if (slowdownActive.value && slowdownRemainSec.value > 0) {
     slowdownRemainSec.value--
     if (slowdownRemainSec.value <= 0)
@@ -484,22 +500,15 @@ function updateRuntimeCounters() {
   }
 }
 
-watch(status, (newVal) => {
-  if (newVal?.nextChecks) {
-    slowdownActive.value = newVal.slowdown?.active === true
-    slowdownRemainSec.value = newVal.slowdown?.remainSec || 0
-    slowdownDelaySec.value = newVal.slowdown?.recommendedDelaySec || 0
-    const wakeMin = Number((newVal as any).watchlistWakeBeforeMinutes)
-    if (wakeMin > 0)
-      watchlistWindowMinutes.value = wakeMin
-    if (Array.isArray(newVal.watchlistRipe))
-      watchlistRipe.value = newVal.watchlistRipe
-    updateRuntimeCounters()
-  }
-
-  if (newVal?.uptime !== undefined)
-    localUptime.value = newVal.uptime
-}, { deep: true })
+watch(status, (snapshot) => {
+  localUptime.value = snapshot?.uptime || 0
+  slowdownActive.value = connected.value && snapshot?.slowdown?.active === true
+  slowdownRemainSec.value = snapshot?.slowdown?.remainSec || 0
+  slowdownDelaySec.value = snapshot?.slowdown?.recommendedDelaySec || 0
+  const wakeMin = Number(snapshot?.watchlistWakeBeforeMinutes)
+  watchlistWindowMinutes.value = wakeMin > 0 ? wakeMin : 1
+  updateWatchlist(connected.value && Array.isArray(snapshot?.watchlistRipe) ? snapshot.watchlistRipe : [])
+}, { immediate: true })
 
 function getLogTagClass(tag: string) {
   if (tag === '错误')
@@ -688,65 +697,66 @@ async function refreshBag(force = false) {
   await bagStore.fetchBag(currentAccountId.value)
 }
 
+function refreshLogs() {
+  if (!currentAccountId.value || !currentAccount.value)
+    return
+  return statusStore.fetchLogs(currentAccountId.value, {
+    module: filter.module || undefined,
+    event: filter.event || undefined,
+    keyword: filter.keyword || undefined,
+    isWarn: filter.isWarn === 'warn' ? true : filter.isWarn === 'info' ? false : undefined,
+  })
+}
+
 async function refresh(forceReloadLogs = false) {
-  if (!currentAccountId.value)
+  const id = currentAccountId.value
+  if (!id || !currentAccount.value)
     return
-
   const account = currentAccount.value
-  if (!account)
-    return
-
   // 首次加载、断线回退时走 HTTP；实时连接正常时优先依赖 WS 推送。
-  if (!realtimeConnected.value) {
-    await statusStore.fetchStatus(currentAccountId.value)
-    await statusStore.fetchAccountLogs(currentAccountId.value)
-  }
+  // 全局状态仍由侧栏订阅和轮询；此处只在回退阶段补齐状态与账号日志。
+  await Promise.allSettled([
+    !realtimeConnected.value && statusStore.fetchStatus(id),
+    !realtimeConnected.value && statusStore.fetchAccountLogs(id),
+    (forceReloadLogs || hasActiveLogFilter.value || !realtimeConnected.value) && refreshLogs(),
+    refreshBag(),
+    fetchDailyEvents(),
+  ])
 
-  if (forceReloadLogs || hasActiveLogFilter.value || !realtimeConnected.value) {
-    await statusStore.fetchLogs(currentAccountId.value, {
-      module: filter.module || undefined,
-      event: filter.event || undefined,
-      keyword: filter.keyword || undefined,
-      isWarn: filter.isWarn === 'warn' ? true : filter.isWarn === 'info' ? false : undefined,
-    })
-  }
-
-  // 仅在账号运行且连接稳定后再拉背包，避免启动阶段出现 500。
-  await refreshBag()
-  await fetchDailyEvents()
-  // 在途经验估算用：地块 60 秒缓存，失败不打断面板刷新
+  // 只要账号在运行就预取地块/排行榜，供升级时间估算与下一茬预测使用。
+  // 地块 60 秒缓存、排行榜 5 分钟缓存，失败不打断面板刷新。
   if (account.running) {
     try {
-      await farmStore.fetchLands(currentAccountId.value, 'consumer')
+      await farmStore.fetchLands(id, 'consumer')
     }
     catch {}
-    // 下一茬预测用：按当前策略拉排行榜，5 分钟缓存
     const sort = STRATEGY_SORT[settingStore.settings?.plantingStrategy || 'max_exp']
     if (sort)
       await loadRanking(sort)
   }
 }
 
-function syncRealtimeAccount() {
-  if (currentAccountId.value)
-    statusStore.connectRealtime(currentAccountId.value)
-}
-
 function onLogFilterChange() {
-  refresh(true)
+  void refreshLogs()
 }
 
 function onLogSearchTrigger() {
-  refresh(true)
+  void refreshLogs()
 }
 
-watch(currentAccountId, async (newId, oldId) => {
-  if (oldId !== undefined && newId !== oldId) {
-    statusStore.clearAccountScopedData()
-    bagStore.clearBag()
-    resetDashboardState()
-  }
-  syncRealtimeAccount()
+watch(currentAccountId, () => {
+  statusStore.clearAccountScopedData()
+  bagStore.clearBag()
+  resetDashboardState()
+  loginFlowSeq++
+  reloginBusy.value = false
+  showReloginModal.value = false
+})
+
+// 本地记住的 id 可能先于账号列表到达，必须等真实账号就绪再首次加载。
+watch(() => currentAccount.value?.id, async (id) => {
+  if (!id)
+    return
   await refresh(true)
   scrollToNewest()
 })
@@ -762,10 +772,14 @@ watch(() => JSON.stringify(status.value?.operations || {}), (next, prev) => {
   refreshBag()
 })
 
+watch(() => filter.keyword, (value, previous) => {
+  if (!value && previous)
+    void refreshLogs()
+})
+
 watch(hasActiveLogFilter, (enabled) => {
   statusStore.setRealtimeLogsEnabled(!enabled)
-  refresh()
-})
+}, { flush: 'sync' })
 
 function onLogScroll(event: Event) {
   const element = event.target as HTMLElement
@@ -815,9 +829,14 @@ function scrollToNewest() {
 
 onMounted(async () => {
   statusStore.setRealtimeLogsEnabled(!hasActiveLogFilter.value)
-  syncRealtimeAccount()
   await refresh()
   scrollToNewest()
+})
+
+onBeforeUnmount(() => {
+  dailyEventsRequestId++
+  loginFlowSeq++
+  statusStore.setRealtimeLogsEnabled(true)
 })
 
 // Auto refresh fallback every 10s (WS 断开或启用筛选时回退 HTTP)
@@ -827,29 +846,13 @@ useIntervalFn(updateRuntimeCounters, 1000)
 </script>
 
 <template>
-  <div v-if="currentStatusReady && status?.requestProfile?.policySupported" class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg bg-slate-100 px-4 py-3 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300" role="status">
-    <strong :class="status.requestProfile.enabled ? '' : 'text-red-600 dark:text-red-400'">当前连接通信限流：{{ status.requestProfile.enabled ? '已开启' : '已关闭' }}</strong>
-    <span>近 60 秒结算 {{ status.requestProfile.windowCount }} 次 · 好友 {{ status.requestProfile.friendCount }} 次</span>
-    <span v-if="status.requestProfile.watchModeActive">热点窗口：总量/好友 ×1.5，进门/读地 ×{{ status.requestProfile.watchModeBoost }}</span>
-    <span v-if="status.requestProfile.enabled">
-      总预算 {{ status.requestProfile.effectiveTotalLimit }}
-      <template v-if="status.requestProfile.rosterSize > 0">（{{ status.requestProfile.rosterSize }} 位好友）</template>
-      · 好友 {{ status.requestProfile.effectiveFriendLimit }} · 单接口 {{ status.requestProfile.perMethodLimit }}
-      <template v-if="status.requestProfile.rosterReads">
-        · 农场摘要 {{ status.requestProfile.rosterReads.farm.count }}/{{ status.requestProfile.rosterReads.farm.limit }}
-        · 牧场名单 {{ status.requestProfile.rosterReads.ranch.count }}/{{ status.requestProfile.rosterReads.ranch.limit }}
-      </template>
-      <template v-else-if="status.sessionUpgrade">· 重启账号进程后启用农牧场名单分额</template>
-    </span>
-    <span v-if="status.requestProfile.enabled && status.sessionUpgrade && status.requestProfile.rosterSize === undefined">好友增量将在连接更新后生效</span>
-  </div>
   <div v-if="currentStatusReady && status?.sessionUpgrade?.requiresRescan" class="mb-4 flex flex-wrap items-center justify-between gap-3 border border-amber-300 rounded-xl bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" role="status">
     <p>更新已保留旧游戏连接。新通信控制需要重新建立连接后生效。{{ currentAccount?.platform === 'wx' ? '请为此账号重新扫码，新授权会替换旧连接。' : '请更新登录码后重启此账号。' }}</p>
     <BaseButton v-if="currentAccount?.platform === 'wx'" variant="secondary" @click="rescanFromHome">
       重新扫码并更新连接
     </BaseButton>
   </div>
-  <div class="dashboard-content flex flex-col gap-5 pt-1 md:pt-2">
+  <div class="dashboard-content flex flex-col gap-4">
     <div
       v-if="slowdownActive"
       class="flex flex-wrap items-center justify-between gap-3 border border-amber-300 rounded-lg bg-amber-50 px-4 py-3 dark:border-amber-700 dark:bg-amber-900/20"
@@ -870,67 +873,51 @@ useIntervalFn(updateRuntimeCounters, 1000)
         {{ slowdownClearing ? '取消中…' : '取消降速' }}
       </button>
     </div>
-    <div class="grid grid-cols-1 gap-4 lg:grid-cols-3 sm:grid-cols-2">
-      <div class="ui-card metric-card min-h-[168px] flex flex-col rounded-lg p-5">
-        <div class="mb-2 flex items-start justify-between">
-          <div class="flex items-center gap-1.5 text-sm text-gray-500">
-            <div class="i-fas-user-circle" />
-            账号
+    <div class="dashboard-cards grid gap-4">
+      <FarmHeader :title="displayName" :level="status?.status?.level" :state="accountState" :active="connected">
+        <template #hint>
+          <span v-if="connected" class="runtime inline-flex items-center gap-1.5 text-xs tabular-nums">
+            <span class="i-carbon-time" />已运行 {{ formatDuration(localUptime) }}
+          </span>
+        </template>
+        <div v-if="connected && status?.levelProgress?.needed" class="experience mt-4 max-w-sm">
+          <div class="flex flex-wrap items-baseline justify-between gap-1 text-xs">
+            <span>升级进度</span>
+            <strong class="tabular-nums">{{ status.levelProgress.current }} / {{ status.levelProgress.needed }}</strong>
           </div>
-          <div class="flex items-center gap-2">
-            <div class="rounded-lg bg-blue-100 px-2 py-0.5 text-xs text-blue-700 dark:bg-blue-900/30 dark:text-blue-300">
-              Lv.{{ status?.status?.level || 0 }}
-            </div>
-            <button
-              v-if="currentAccount?.platform === 'wx'"
-              class="rounded bg-emerald-500 px-2 py-1 text-xs text-white transition hover:bg-emerald-600 disabled:opacity-50"
-              :disabled="reloginBusy"
-              title="优先恢复现有连接，确认离线后再尝试登录"
-              @click="reloginFromHome"
-            >
-              {{ reloginBusy ? '登录中…' : '重新登录' }}
-            </button>
-            <button
-              v-if="currentAccount?.platform === 'wx'"
-              class="rounded bg-blue-500 px-2 py-1 text-xs text-white transition hover:bg-blue-600"
-              title="跳过旧凭据，直接用微信扫码为当前账号更换授权"
-              @click="rescanFromHome"
-            >
-              重新扫码授权
-            </button>
-            <button
-              v-if="currentAccountNeedsRescan"
-              class="rounded bg-amber-500 px-2 py-1 text-xs text-white transition hover:bg-amber-600"
-              title="重新登录凭据需要更新：打开自助页面，可把新二维码推送到手机"
-              @click="openWxLoginHelp"
-            >
-              需重新扫码·发到手机
-            </button>
-          </div>
-        </div>
-        <div class="mb-1 truncate text-xl font-bold" :title="displayName">
-          {{ displayName }}
-        </div>
-        <div class="mt-auto">
-          <div class="mb-1 flex justify-between text-xs text-gray-500">
-            <div class="flex items-center gap-1">
-              <div class="i-fas-bolt text-blue-400" />
-              <span>EXP</span>
-            </div>
-            <span>{{ status?.levelProgress?.current || 0 }} / {{ status?.levelProgress?.needed || '?' }}</span>
-          </div>
-          <div class="h-2 w-full overflow-hidden rounded-full bg-gray-100 dark:bg-gray-700">
-            <div
-              class="h-full rounded-full bg-blue-500 transition-all duration-500"
-              :style="{ width: `${getExpPercent(status?.levelProgress)}%` }"
-            />
-          </div>
-          <div class="mt-2 flex justify-between text-xs text-gray-400">
-            <span>效率: {{ expRate }}</span>
+          <progress class="level-track" :value="getExpPercent(status.levelProgress)" max="100" aria-label="升级进度" />
+          <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+            <span>经验 {{ expRate }}</span>
             <span v-if="timeToLevel" :title="levelEtaTitle">{{ levelEtaLabel }}：{{ timeToLevel }}</span>
           </div>
         </div>
-      </div>
+        <p v-else-if="currentAccountNeedsRescan" class="mt-3 text-sm">
+          微信授权已失效，请重新扫码。
+        </p>
+        <p v-else-if="!currentAccountId" class="mt-3 text-sm">
+          从右上角添加农场账号。
+        </p>
+        <p v-else-if="recoveryText" class="mt-3 break-words text-sm" role="status">
+          {{ recoveryText }}。可在「设置 → 自动控制」调整微信断线自动恢复。
+        </p>
+        <p v-else-if="currentAccountDisconnected" class="mt-3 text-sm">
+          {{ currentAccount?.running ? '连接暂时中断，等待恢复。' : '账号未运行，可在设置中启动。' }}
+        </p>
+        <p v-if="connected && currentAccountNeedsRescan" class="mt-2 text-sm">
+          当前连接仍在线，请更新下次登录所需的授权。
+        </p>
+        <template v-if="currentAccount?.platform === 'wx'" #actions>
+          <button type="button" class="farm-action" :disabled="reloginBusy" title="优先恢复现有连接，确认离线后再尝试登录" @click="reloginFromHome">
+            <span class="i-carbon-renew" />{{ reloginBusy ? '登录中…' : '重新登录' }}
+          </button>
+          <button type="button" class="farm-action" :class="{ primary: currentAccountNeedsRescan }" title="直接用微信扫码为当前账号更换授权" @click="rescanFromHome">
+            <span class="i-carbon-qr-code" />重新扫码授权
+          </button>
+          <button v-if="currentAccountNeedsRescan" type="button" class="farm-action" title="打开自助页面，可把新二维码推送到手机" @click="openWxLoginHelp">
+            需重新扫码·发到手机
+          </button>
+        </template>
+      </FarmHeader>
 
       <div class="ui-card metric-card min-h-[168px] flex flex-col justify-between rounded-lg p-5">
         <div class="grid grid-cols-4 gap-3">
@@ -1051,51 +1038,61 @@ useIntervalFn(updateRuntimeCounters, 1000)
           </div>
         </div>
       </div>
+
+      <CheckCountdowns />
     </div>
 
-    <div class="dashboard-cards grid gap-5">
+    <ResourceBalances
+      :balances="status?.status" :gold-gained="status?.sessionGoldGained" :coupon-gained="status?.sessionCouponGained"
+      :items="dashboardItems" :ready="!!currentAccountId && bagStore.loadedAccountId === currentAccountId"
+      :inventory-error="bagStore.error"
+    />
+    <RequestProfile v-if="status" :profile="status.requestProfile" :runtime="status.sessionRuntime" :upgrading="!!status.sessionUpgrade" />
+
+    <div class="dashboard-cards grid gap-4">
       <div class="min-w-0 flex flex-col">
-        <div class="ui-card-elevated flex flex-1 flex-col rounded-lg p-5">
-          <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-            <h3 class="flex items-center gap-2 whitespace-nowrap text-lg font-medium">
-              <div class="i-carbon-document" />
+        <div class="logs-panel ui-card min-w-0 flex flex-1 flex-col rounded-2xl p-4 lg:p-5">
+          <div class="mb-4 min-w-0 flex flex-col gap-3">
+            <h3 class="flex items-center gap-2 whitespace-nowrap text-base font-semibold">
+              <div class="i-carbon-document text-[var(--theme-primary)]" />
               <span>运行日志</span>
+              <span v-if="allLogs.length" class="rounded-md bg-[var(--surface-3)] px-2 py-0.5 text-xs tabular-nums">{{ allLogs.length }}</span>
             </h3>
 
-            <div class="flex flex-wrap items-center gap-2 text-sm">
+            <div class="log-controls grid items-center gap-2 text-sm">
               <BaseSelect
                 v-model="filter.module"
                 :options="modules"
-                class="w-30 sm:w-32"
+                class="min-w-0"
                 @change="onLogFilterChange"
               />
 
               <BaseSelect
                 v-model="filter.event"
                 :options="events"
-                class="w-30 sm:w-32"
+                class="min-w-0"
                 @change="onLogFilterChange"
               />
 
               <BaseSelect
                 v-model="filter.isWarn"
                 :options="logLevels"
-                class="w-30 sm:w-32"
+                class="min-w-0"
                 @change="onLogFilterChange"
               />
 
               <BaseInput
                 v-model="filter.keyword"
-                placeholder="关键词..."
-                class="w-30 sm:w-32"
+                placeholder="搜索日志"
+                class="min-w-0"
                 clearable
                 @keyup.enter="onLogSearchTrigger"
-                @clear="onLogSearchTrigger"
               />
 
               <BaseButton
                 variant="primary"
                 size="sm"
+                aria-label="搜索日志"
                 @click="onLogSearchTrigger"
               >
                 <div class="i-carbon-search" />
@@ -1113,7 +1110,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
             </div>
           </div>
 
-          <div ref="logContainer" class="ui-subtle-panel max-h-[50vh] min-h-0 flex-1 overflow-y-auto rounded-lg p-4 text-sm leading-relaxed font-mono" @scroll="onLogScroll">
+          <div ref="logContainer" class="log-body min-h-52 flex-1 overflow-y-auto text-sm leading-relaxed" @scroll="onLogScroll">
             <div v-if="!allLogs.length" class="py-8 text-center text-gray-400">
               <div class="i-carbon-document-blank mx-auto mb-3 text-3xl text-gray-300" />
               <div class="text-sm text-gray-500 dark:text-gray-400">
@@ -1123,21 +1120,27 @@ useIntervalFn(updateRuntimeCounters, 1000)
                 运行账号后，这里会持续追加巡查、种植、任务和出售记录。
               </div>
             </div>
-            <div v-for="log in allLogs" :key="log.ts + log.msg" class="mb-1 break-words">
-              <span class="mr-2 select-none text-gray-400">[{{ formatLogTime(log.time, log.ts) }}]</span>
-              <span class="mr-2 rounded px-1.5 py-0.5 text-xs font-bold" :class="getLogTagClass(log.tag)">{{ log.tag }}</span>
-              <span v-if="log.meta?.event" class="mr-2 rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-500 dark:bg-blue-900/20 dark:text-blue-400">{{ getEventLabel(log.meta.event) }}</span>
-              <span v-if="log.meta?.automationCategory && AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] !== log.tag" class="mr-2 text-xs text-violet-500">{{ AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] || '' }}</span>
-              <span :class="getLogMsgClass(log.tag)">{{ log.msg }}</span>
+            <div v-for="log in allLogs" :key="logRowKey(log)" class="log-entry">
+              <time class="log-time">{{ formatLogTime(log.time, log.ts) }}</time>
+              <div class="[overflow-wrap:anywhere] min-w-0">
+                <span class="mr-2 rounded px-1.5 py-0.5 text-xs font-bold" :class="getLogTagClass(log.tag)">{{ log.tag }}</span>
+                <span v-if="log.meta?.event" class="mr-2 rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-500 dark:bg-blue-900/20 dark:text-blue-400">{{ getEventLabel(log.meta.event) }}</span>
+                <span v-if="log.meta?.automationCategory && AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] !== log.tag" class="mr-2 text-xs text-violet-500">{{ AUTOMATION_CATEGORY_LABELS[log.meta.automationCategory] || '' }}</span>
+                <span :class="getLogMsgClass(log.tag)">{{ log.msg }}</span>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      <div class="min-w-0 flex flex-col gap-5">
-        <CheckCountdowns />
+      <div class="min-w-0 flex flex-col gap-4">
+        <DailyEarnings
+          v-if="currentStatusReady && status?.farmDailyEarnings"
+          :data="status.farmDailyEarnings"
+          class="ui-card rounded-2xl p-4"
+        />
 
-        <div class="ui-card flex-1 rounded-lg p-5">
+        <div class="ui-card flex-1 rounded-2xl p-4">
           <h3 class="mb-3 flex items-center gap-2 text-lg font-medium">
             <div class="i-carbon-chart-column" />
             <span>今日统计</span>
@@ -1182,7 +1185,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
         </div>
       </div>
 
-      <div v-if="watchlistRipe.length" class="ui-card col-span-full min-w-0 rounded-lg p-5">
+      <div v-if="watchlistRipe.length" class="ui-card col-span-full min-w-0 rounded-2xl p-4">
         <h3 class="mb-3 flex items-center gap-2 text-lg font-medium">
           <div class="i-carbon-star-filled text-yellow-500" />
           <span>重点监控</span>
@@ -1209,7 +1212,7 @@ useIntervalFn(updateRuntimeCounters, 1000)
         </div>
       </div>
 
-      <div class="ui-card col-span-full min-w-0 rounded-lg p-5">
+      <div class="ui-card col-span-full min-w-0 rounded-2xl p-4">
         <h3 class="mb-3 flex items-center gap-2 text-lg font-medium">
           <div class="i-carbon-list-checked" />
           <span>今日事件</span>
@@ -1277,14 +1280,87 @@ useIntervalFn(updateRuntimeCounters, 1000)
 .dashboard-content {
   container: dashboard / inline-size;
 }
-
 .dashboard-cards {
   grid-template-columns: minmax(0, 1fr);
 }
-
-@container dashboard (inline-size >= 48rem) {
+@container dashboard (min-width: 50rem) {
   .dashboard-cards {
-    grid-template-columns: minmax(0, 2fr) minmax(20rem, 1fr); /* 为双列统计卡预留宽度 */
+    grid-template-columns: minmax(0, 1.9fr) minmax(20rem, 1fr);
+  }
+}
+.experience,
+.runtime {
+  color: color-mix(in srgb, var(--theme-text) 85%, var(--muted-text));
+}
+.level-track {
+  width: 100%;
+  height: 0.5rem;
+  display: block;
+  margin-top: 0.5rem;
+  border-radius: 1rem;
+  overflow: hidden;
+  appearance: none;
+  background: var(--surface-border);
+}
+.level-track::-webkit-progress-bar {
+  background: transparent;
+}
+.level-track::-webkit-progress-value {
+  background: var(--theme-gradient);
+  border-radius: 1rem;
+}
+.level-track::-moz-progress-bar {
+  background: var(--theme-gradient);
+  border-radius: 1rem;
+}
+.logs-panel {
+  container: logs / inline-size;
+}
+.log-body {
+  max-height: clamp(18rem, 55vh, 38rem);
+  scrollbar-gutter: stable;
+}
+.log-entry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.9rem;
+  padding: 0.68rem 0.18rem;
+  border-top: 1px solid var(--surface-border);
+}
+.log-time {
+  padding-top: 0.18rem;
+  font-size: 0.76rem;
+  color: var(--muted-text);
+  font-variant-numeric: tabular-nums;
+}
+.log-controls {
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr) auto auto;
+}
+@container logs (max-width: 39rem) {
+  .log-controls {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) auto auto;
+  }
+  .log-controls > :nth-child(3) {
+    grid-column: 3 / -1;
+  }
+  .log-controls > :nth-child(4) {
+    grid-column: 1 / 4;
+  }
+}
+@container logs (max-width: 29rem) {
+  .log-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .log-controls > :nth-child(3),
+  .log-controls > :nth-child(4) {
+    grid-column: auto;
+  }
+  .log-entry {
+    gap: 0.5rem;
+    font-size: 0.8rem;
+  }
+  .log-time {
+    font-size: 0.7rem;
   }
 }
 </style>

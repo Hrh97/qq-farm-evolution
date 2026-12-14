@@ -34,8 +34,15 @@ function assertMethodExempt(file, relPath, method) {
 test('图鉴领取与逐块施肥的业务拒绝不计入异常降速', () => {
   assertMethodExempt(src('services', 'task.js'), 'services/task.js', 'ClaimAllRewardsV2');
   assertMethodExempt(src('services', 'illustrated.js'), 'services/illustrated.js', 'ClaimAllRewardsV2');
+  // 上游把逐块施肥的 Fertilize 发包收口到 farm-api.js 的 sendFertilizerRequest，
+  // 标记仍在发包点；farm-fertilizer.js 通过 fertilizeOrganicOnce 间接调用。
   assertMethodExempt(src('services', 'farm-api.js'), 'services/farm-api.js', 'Fertilize');
-  assertMethodExempt(src('services', 'farm-fertilizer.js'), 'services/farm-fertilizer.js', 'Fertilize');
+  const fertilizer = src('services', 'farm-fertilizer.js');
+  assert.match(
+    fertilizer,
+    /fertilizeOrganicOnce\(/,
+    'farm-fertilizer.js 应通过 farm-api.js 的 fertilizeOrganicOnce 逐块施肥',
+  );
 });
 
 test('network.js 仅对业务错误应用豁免标记', () => {
