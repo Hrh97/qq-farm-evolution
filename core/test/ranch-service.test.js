@@ -24,6 +24,7 @@ process.env.FARM_SESSION_LOG_DIR = fixturePath('session-logs');
 const codec = require('../src/services/ranch-codec');
 const { encode, decode } = require('../src/runtime/session-codec');
 const { createRanchService, STEAL_VISIT_CALLS } = require('../src/services/ranch-service');
+const { metadata: { facilities: facilityConfigs } } = require('../src/services/ranch-model');
 const { createGameSceneCoordinator, sceneAdmission } = require('../src/runtime/game-scene-coordinator');
 test.after(() => {
   // Run after the daily-feedback exit flush, which can otherwise recreate the fixture directory.
@@ -74,11 +75,12 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
       } else if (method === 'AllCells') reply = { grid_width: 10, grid_height: 10, facilities: malformed && writes ? [{ ...facilities[0], instance_id: '0' }] : facilities };
       else if (method === 'GetBag') reply = { global_scene_id: 2,
         physical_items: [{ id: '7001', count: String(grass) }, ...[...cubs].map(([id, count]) => ({ id, count: String(count) })), ...f.lockedCubs, ...f.products.filter(row => BigInt(row.count) > 0n)],
-        virtual_items: [{ id: '1007', count: String(gold) }, ...(upgrade ? [{ id: '1102', count: '40000' }] : [])] };
+        virtual_items: [{ id: '1007', count: String(gold) }, ...(upgrade ? [{ id: '1102', count: String(f.upgradeExp ?? 40000) }] : [])] };
       else if (method === 'GetFacilityDetail') {
-        const facility = facilities[0]; assert.equal(request.instance_id, facility.instance_id);
+        const facility = facilities.find(row => row.instance_id === request.instance_id);
+        assert.ok(facility);
         reply = { info: { instance_id: facility.instance_id, facility_id: facility.facility_id, module_type: facility.module_type,
-          level: facility.level, upgrade_cost: [{ id: '1007', count: String(f.upgradeCost) }] } };
+          level: facility.level, upgrade_cost: f.upgradeCosts ?? [{ id: '1007', count: String(f.upgradeCost) }] } };
       }
       else if (method === 'ShopProfiles') reply = { shop_profiles: [5, 6].map(shop_id => ({ shop_id, global_scene_ids: [2] })) };
       else if (method === 'ShopInfo') reply = { goods_list: f.goods() };
@@ -94,12 +96,12 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         assert.equal(request.reason, 2);
         f.friendVisits.push(request.host_gid);
         reply = { basic: { gid: request.host_gid, name: '测试好友' }, is_tourist: f.tourist === true,
-          homestead_cells: { facilities: f.friendFacilityIds.map(instance_id => ({ instance_id })) } };
+          homestead_cells: { facilities: f.friendFacilityIds.map(instance_id => ({ instance_id, ...f.friendFacility })) } };
       } else if (method === 'GetRanchDetail') {
         assert.ok(f.friendHosts.includes(request.host_gid));
         reply = { ranches: f.friendRanches };
       } else if (method === 'GetRanchOpTimes') {
-        reply = { ops: [{ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' }] };
+        reply = { ops: f.opTimes || [{ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' }] };
       } else if (method === 'LeaveHomestead') {
         assert.ok(f.friendHosts.includes(request.host_gid));
         reply = {};
@@ -107,20 +109,37 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
         if (f.queueFull) throw decode(encode(Object.assign(new Error('synthetic request queue full'), { isLocalRequestRejection: true })));
         if (f.rejectUnsent) throw Object.assign(new Error('synthetic budget rejection'), { isGovernedRejection: true });
         beforeWrite?.(); writes++;
-        if (failure) throw decode(encode(Object.assign(new Error('synthetic timeout'), { code: 'LOCAL_REQUEST_TIMEOUT' })));
-        if (method === 'ClientReportProgress') {
+        if (f.rejectUpgrade && method === 'UpgradeBuilding')
+          throw Object.assign(new Error('synthetic decline'), { isServerBusinessError: true });
+        if (failure) throw decode(encode(Object.assign(new Error('synthetic write failure'),
+          { code: typeof failure === 'string' ? failure : 'LOCAL_REQUEST_TIMEOUT' })));
+        if (method === 'PutHazard') {
+          assert.deepEqual(request, { host_gid: '73', ranch_inst_id: '51', count: '1', op_id: '11003' });
+          const hazard = { hazard_id: '37', owner: String(gid), hazard_type: 1 };
+          f.friendRanches[0].hazards.push(hazard);
+          reply = { actual_count: '1', remaining_times: '1', hazards: [hazard], rewards: [] };
+        } else if (method === 'ClientReportProgress') {
           assert.deepEqual(request, { task_id: '300008', progress: '1' });
           f.tasks.find(task => task.id === request.task_id).progress = request.progress;
           reply = { task_info: { growth_tasks: f.tasks } };
-        } else if (method === 'UpgradeBuilding') {
-          assert.equal(request.inst_id, facilities[0].instance_id);
-          gold -= f.upgradeCost; facilities[0].upgrade_state = 1; facilities[0].upgrade_end_time = String(Math.floor(now / 1000) + 10);
-          reply = { upgrade: { inst_id: request.inst_id, target_facility_id: 6001002, target_level: 2, state: 1, end_time: facilities[0].upgrade_end_time } };
-        } else if (method === 'CompleteBuildingUpgrade') {
-          assert.equal(request.inst_id, facilities[0].instance_id);
-          Object.assign(facilities[0], { facility_id: 6001002, level: 2, capacity: 4, upgrade_state: 0, upgrade_end_time: '0' });
-          facilities[0].ranch.capacity = 4;
-          reply = { facility: facilities[0], item: { inst_id: request.inst_id, facility_id: 6001002, level: 2 } };
+        } else if (method === 'UpgradeBuilding' || method === 'CompleteBuildingUpgrade') {
+          const facility = facilities.find(row => row.instance_id === request.inst_id);
+          assert.ok(facility);
+          const current = facilityConfigs.find(row => row.facility_id === facility.facility_id);
+          const target = facilityConfigs.find(row => row.facility_id === current.next_facility_id);
+          assert.ok(target);
+          if (method === 'UpgradeBuilding') {
+            gold -= f.upgradeCost;
+            facility.upgrade_state = 1;
+            facility.upgrade_end_time = String(Math.floor(now / 1000) + 10);
+            reply = { upgrade: { inst_id: request.inst_id, target_facility_id: target.facility_id, target_level: target.level,
+              state: 1, end_time: facility.upgrade_end_time } };
+          } else {
+            Object.assign(facility, { facility_id: target.facility_id, level: target.level, capacity: target.capacity,
+              upgrade_state: 0, upgrade_end_time: '0' });
+            if (facility.ranch) facility.ranch.capacity = target.capacity;
+            reply = { facility, item: { inst_id: request.inst_id, facility_id: target.facility_id, level: target.level } };
+          }
         } else if (method === 'BuyGoods') {
           const good = f.goods().find(row => row.id === request.goods_id);
           const count = Number(request.num);
@@ -3759,4 +3778,229 @@ test('保存失败清理临时文件且保留可继续使用的原有操作记�
   assert.deepEqual(fs.readdirSync(root).filter(name => name.startsWith(`${path.basename(f.file)  }.`)), []);
   assert.equal((await f.service.cancel(quote)).ok, true);
   assert.equal(f.writes, 0);
+});
+
+async function mosquitoFixture(extra = {}) {
+  const f = fixture();
+  f.friendRoster.push({ gid: '72' }, { gid: '73' });
+  f.friendFacility = { facility_id: 6001003, module_type: 6, state: 1 };
+  f.friendRanches.push({ ranch_inst_id: '51', husbandry_type: 1, hazards: [] });
+  f.opTimes = [{ op_id: '11003', times_limit: '3', used_times: '1', remaining_times: '2' }];
+  await setOnlyAutomation(f, { friendMosquito: true, mosquitoTarget: '73', mosquitoDailyLimit: 1, ...extra });
+  return f;
+}
+
+test('ranch mischief requires an explicit target and daily budget and uses the existing help opportunity', async () => {
+  const blank = fixture();
+  assert.equal((await blank.service.getAutomation()).data.policy.friendMosquito, false);
+  for (const bad of [{}, { mosquitoTarget: '73' }, { mosquitoTarget: '73', mosquitoDailyLimit: 4 },
+    { mosquitoTarget: '0', mosquitoDailyLimit: 1 }]) {
+    assert.equal((await blank.service.setAutomation({ enabled: true, friendMosquito: true, ...bad })).ok, false);
+  }
+  const f = await mosquitoFixture();
+  assert.equal(f.service.schedule().help, true);
+  f.friendQuiet = true;
+  await f.service.automate('help');
+  f.friendQuiet = false;
+  f.blockedFriends.push('73');
+  await f.service.automate('help');
+  assert.deepEqual(f.friendVisits, []);
+  f.blockedFriends.length = 0;
+  f.realScene = true;
+  const result = await f.service.automate('help');
+  assert.equal(result.data?.outcome, 'confirmed', JSON.stringify(result));
+  assert.deepEqual(f.friendVisits, ['73']);
+  assert.equal(f.calls.filter(x => x === 'GetRanchDetail').length, 2);
+  assert.equal(f.scene.snapshot().scene, 1);
+  await f.make().automate('help');
+  assert.equal(f.writes, 1);
+  f.advance(86400000);
+  f.friendRanches[0].hazards = [];
+  await f.make().automate('help');
+  assert.equal(f.writes, 2);
+});
+
+test('mosquito automation stops on revocation, unavailable quota and unknown receipt without blocking own harvest', async () => {
+  for (const reason of ['quiet', 'quota', 'missing', 'disabled']) {
+    const f = await mosquitoFixture();
+    if (reason === 'missing') f.friendRoster.pop();
+    if (reason === 'quota') f.opTimes[0].remaining_times = '0';
+    if (reason === 'disabled') await setOnlyAutomation(f, { friendMosquito: false });
+    if (reason === 'quiet') f.onRead = method => { if (method === 'GetRanchOpTimes') f.friendQuiet = true; };
+    await f.service.automate('help');
+    assert.equal(f.writes, 0, reason);
+  }
+  const f = await mosquitoFixture({ harvest: true, mosquitoDailyLimit: 2 });
+  f.timeout();
+  assert.equal((await f.service.automate('help')).data?.outcome, 'unknown');
+  f.timeout(false);
+  const restored = f.make();
+  f.advance(600000);
+  await restored.automate('help');
+  assert.equal(f.writes, 1);
+  assert.equal((await restored.automate('farm')).data?.action, 'harvest');
+});
+
+test('mosquito quota is refunded only before send and a later matching observation can release a durable hold', async () => {
+  const f = await mosquitoFixture();
+  f.rejectUnsent = true;
+  assert.equal((await f.service.automate('help')).data?.outcome, 'not_sent');
+  assert.equal((await f.service.getAutomation()).data.mosquitoPending, false);
+  f.rejectUnsent = false;
+  f.timeout();
+  assert.equal((await f.make().automate('help')).data?.outcome, 'unknown');
+  f.timeout(false);
+  const restored = f.make();
+  const hazard = { hazard_id: '37', owner: '43', hazard_type: 1 };
+  f.friendRanches[0].hazards.push(hazard);
+  assert.equal((await restored.getFriend('73')).ok, true);
+  assert.equal((await restored.getAutomation()).data.mosquitoPending, true);
+  hazard.owner = '42';
+  assert.equal((await restored.getFriend('73')).ok, true);
+  const { data } = await restored.getAutomation();
+  assert.equal(data.mosquitoPending, false);
+  assert.equal(data.usage.mosquito, '1');
+  await restored.automate('help');
+  assert.equal(f.writes, 1);
+});
+
+test('mosquito attempts yield the next help opportunity to cleaning even after cooldown', async () => {
+  const f = await mosquitoFixture({ friendClean: true, mosquitoDailyLimit: 2 });
+  f.friendRoster[1] = flaggedFriend('73');
+  await f.service.automate('help');
+  f.advance(601000);
+  f.friendRoster[1] = flaggedFriend('73');
+  f.friendRanches[0].hazards = [{ hazard_id: '41', owner: '43', hazard_type: 1 }];
+  f.opTimes.push({ op_id: '11009', times_limit: '2', used_times: '0', remaining_times: '2' });
+  const next = await f.service.automate('help');
+  assert.equal(next.data?.action, 'cleanFriend', JSON.stringify(next));
+  assert.equal(f.calls.filter(method => method === 'PutHazard').length, 1);
+});
+
+const automaticUpgrade = { upgradeEnabled: true, upgradeFacilityId: '11', upgradeTargetLevel: 2,
+  upgradeDailyLimit: 14000, upgradeReserve: 36000 };
+
+test('automatic facility upgrade is opt-in, respects manual review and budget, and completes once', async t => {
+  const records = ranchLogs(t);
+  const f = fixture(true);
+  assert.equal((await f.service.getAutomation()).data.policy.upgradeEnabled, false);
+  await setOnlyAutomation(f, { ...automaticUpgrade, upgradeReserve: 36001 });
+  await f.service.automate();
+  assert.equal(f.writes, 0);
+  await setOnlyAutomation(f, automaticUpgrade);
+  const manual = await f.service.prepare('upgrade', { facilityId: '11' });
+  assert.equal(manual.ok, true, manual.error);
+  await f.service.automate();
+  assert.equal(f.writes, 0);
+  f.advance(61000);
+  const started = await f.service.automate();
+  assert.equal(started.data?.outcome, 'confirmed', started.error);
+  assert.equal(started.data.action, 'upgrade');
+  assert.equal((await f.service.getAutomation()).data.usage['upgrade:1007'], '14000');
+  await f.service.automate();
+  assert.equal(f.writes, 1);
+  f.advance(11000);
+  const done = await f.service.automate();
+  assert.equal(done.data?.outcome, 'confirmed', done.error);
+  assert.equal(done.data.action, 'completeUpgrade');
+  await f.service.automate();
+  assert.equal(f.writes, 2);
+  const { actionFromLog } = require('../src/services/automation-observability');
+  const events = records.map(({ message, meta }) => actionFromLog(message, meta)).filter(Boolean);
+  assert.equal(events.length, 2);
+  assert.match(events[0].message, /自动开始设施升级/);
+  assert.match(events[1].message, /自动完成设施升级/);
+});
+
+test('automatic upgrade with an unknown receipt holds its phase through day, policy and connection changes', async () => {
+  const f = fixture(true);
+  await setOnlyAutomation(f, automaticUpgrade);
+  f.timeout('SESSION_CONNECTION_CHANGED');
+  const unknown = await f.service.automate();
+  assert.equal(unknown.data?.outcome, 'unknown', unknown.error);
+  f.timeout(false);
+  assert.equal((await f.service.getAutomation()).data.usage['upgrade:1007'], '14000');
+  f.advance(86400000);
+  f.reconnect();
+  f.service = f.make();
+  await setOnlyAutomation(f, { ...automaticUpgrade, upgradeDailyLimit: 28000, upgradeReserve: 0 });
+  await f.service.automate();
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.getAutomation()).data.upgradePending, true);
+  const state = await f.service.getState();
+  assert.equal(state.data.upgradePending, true);
+  assert.equal(state.data.lastOperation, null);
+  assert.equal((await f.service.prepare('upgrade', { facilityId: '11' })).code, 'RANCH_TARGET_HELD');
+  Object.assign(f.facilities[0], { upgrade_state: 2, upgrade_end_time: String(Math.floor(f.time() / 1000) - 1) });
+  const done = await f.service.automate();
+  assert.equal(done.data?.outcome, 'confirmed', done.error);
+  assert.equal(done.data.action, 'completeUpgrade');
+  assert.equal((await f.service.getAutomation()).data.upgradePending, false);
+  assert.equal(f.writes, 2);
+});
+
+test('automatic upgrade releases an unsent reservation and fences an unknown completion without blocking harvest', async () => {
+  const f = fixture(true);
+  await setOnlyAutomation(f, automaticUpgrade);
+  f.rejectUnsent = true;
+  const unsent = await f.service.automate();
+  assert.equal(unsent.data?.outcome, 'not_sent', unsent.error);
+  assert.equal((await f.service.getAutomation()).data.usage['upgrade:1007'], '0');
+  assert.equal(f.writes, 0);
+  f.rejectUnsent = false;
+  assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+  f.advance(10000);
+  f.timeout();
+  assert.equal((await f.service.automate()).data?.outcome, 'unknown');
+  f.timeout(false);
+  f.service = f.make();
+  assert.equal((await f.service.automate()).data?.skipped, true);
+  assert.equal(f.writes, 2);
+  const harvest = await f.service.prepare('harvest', { all: true });
+  assert.equal(harvest.ok, true, harvest.error);
+  assert.equal((await f.service.execute(harvest.data.id)).data?.outcome, 'confirmed');
+  assert.equal((await f.service.prepare('completeUpgrade', { facilityId: '11' })).code, 'RANCH_TARGET_HELD');
+  Object.assign(f.facilities[0], { upgrade_state: 0, upgrade_end_time: '0' });
+  assert.equal((await f.service.prepare('upgrade', { facilityId: '11' })).code, 'RANCH_TARGET_HELD');
+});
+
+test('automatic upgrade targets the selected shed or feed machine and rejects a mixed price', async () => {
+  for (const type of [7, 8]) {
+    const f = fixture(true);
+    f.upgradeExp = 272000;
+    const target = type === 7 ? f.facilities[0] : f.facilities[1];
+    if (type === 7) Object.assign(target, { facility_id: 6002001, module_type: type });
+    Object.assign(target, { upgrade_state: 0, upgrade_end_time: '0' });
+    f.upgradeCost = type === 7 ? 14000 : 6000;
+    f.upgradeCosts = [{ id: '1007', count: String(f.upgradeCost) }, { id: '1102', count: '1' }];
+    await setOnlyAutomation(f, { ...automaticUpgrade, upgradeFacilityId: target.instance_id });
+    await f.service.automate();
+    assert.equal(f.writes, 0);
+    delete f.upgradeCosts;
+    assert.equal((await f.service.automate()).data?.outcome, 'confirmed');
+    f.advance(10000);
+    const completed = await f.service.automate();
+    assert.equal(completed.data?.outcome, 'confirmed', completed.error);
+    assert.equal(completed.data.snapshot.facilities.find(row => row.id === target.instance_id).level, 2);
+    assert.equal(f.writes, 2);
+  }
+});
+
+test('declined upgrade consumes its attempt budget without a success event or a repeat detail request', async t => {
+  const records = ranchLogs(t);
+  const f = fixture(true);
+  await setOnlyAutomation(f, automaticUpgrade);
+  f.rejectUpgrade = true;
+  const decline = await f.service.automate();
+  assert.equal(decline.data?.outcome, 'rejected', decline.error);
+  const current = (await f.service.getAutomation()).data;
+  assert.equal(current.upgradePending, false);
+  assert.equal(current.usage['upgrade:1007'], '14000');
+  const details = f.calls.filter(method => method === 'GetFacilityDetail').length;
+  f.advance(61000);
+  await f.service.automate();
+  assert.equal(f.calls.filter(method => method === 'GetFacilityDetail').length, details);
+  assert.equal(f.writes, 1);
+  const { actionFromLog } = require('../src/services/automation-observability');
+  assert.equal(records.filter(({ message, meta }) => actionFromLog(message, meta)).length, 0);
 });

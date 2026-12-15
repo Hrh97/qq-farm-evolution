@@ -50,6 +50,7 @@ export interface AutomationConfig {
   sell_fruit_scope?: SellFruitScope
   fertilizer_gift?: boolean
   seed_gift_auto_open?: boolean
+  gold_bean_gift?: boolean
   fertilizer_buy_organic?: boolean
   fertilizer_buy_normal?: boolean
   mystery_shop_auto_buy?: boolean
