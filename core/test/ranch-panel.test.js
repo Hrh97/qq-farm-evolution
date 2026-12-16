@@ -581,6 +581,79 @@ test('placement selector visibly uses the same eligible default and edited desti
   assert.equal(f.posts[0].body.input.ranchId, '12'); assert.equal(f.posts[0].url, '/api/ranch/prepare');
 });
 
+test('原有升级目标不自动扩张，按用户选中的机器与等级提交追加设施', async () => {
+  const f = fixture({ upgradeEnabled: true, upgradeFacilityId: '11', upgradeTargetLevel: 2, upgradeDailyLimit: 6000 });
+  await h.flush();
+  f.read(async () => ({ data: { ok: true, data: { ...state(), facilities: [
+    { id: '11', name: '窝', active: true, moduleType: 6, level: 1, maxLevel: 3 },
+    { id: '22', name: '牧草机', active: true, moduleType: 8, level: 1, maxLevel: 4 },
+  ] } } }));
+  await f.store.refresh(); await h.flush();
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const select = text => h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim().startsWith(text))
+    .flatMap(row => h.findAll(row, node => node.tag === 'select'));
+  assert.equal(select('附加设施').length, 0);
+  h.click(button(f.root, '添加升级设施')); await h.flush();
+  select('附加设施')[0].props['onUpdate:modelValue']('22'); await h.flush();
+  select('目标等级')[1].props['onUpdate:modelValue'](3); await h.flush();
+  form.props.onSubmit({ preventDefault() {} }); await h.flush();
+  const { upgradeFacilityId, upgradeAdditional, upgradeTargetLevel } = f.posts[0].body;
+  assert.equal(upgradeFacilityId, '11');
+  assert.equal(upgradeTargetLevel, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(upgradeAdditional)), [{ facilityId: '22', targetLevel: 3 }]);
+});
+
+test('自种牧草独立保存两条水位和购种上限，不默认开启金券供草', async () => {
+  const f = fixture();
+  await h.flush();
+  const form = h.findAll(f.root, node => node.tag === 'form')[0];
+  const input = label => h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === label)
+    .flatMap(row => h.findAll(row, node => node.tag === 'input'))[0];
+  assert.equal(input('低于多少起种'), undefined);
+  input('农场自种牧草并自动补草').props['onUpdate:modelValue'](true);
+  await h.flush();
+  input('低于多少起种').props['onUpdate:modelValue'](80);
+  input('达到多少停种').props['onUpdate:modelValue'](160);
+  input('最多同时种几块').props['onUpdate:modelValue'](3);
+  input('每日购种金币上限').props['onUpdate:modelValue'](200);
+  assert.match(h.textOf(form), /暂停用金券购买成品牧草/);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const { smartFeed, growGrass, grassLow, grassTarget, grassMaxPlots, grassSeedDailyGold } = f.posts[0].body;
+  assert.deepEqual([smartFeed, growGrass, grassLow, grassTarget, grassMaxPlots, grassSeedDailyGold], [false, true, 80, 160, 3, 200]);
+});
+
+test('集市货架按需读取，独立设置折扣、物品与目标币种，切号后清除', async () => {
+  const f = fixture();
+  await h.flush();
+  const calls = [];
+  f.read(async (_url, { params }) => {
+    calls.push(params.view);
+    return { data: { ok: true, data: { ...state(), market: { status: 'open', goods: [
+      { id: '201', shelf: '特惠', price: { name: '便便', count: '7' }, reward: { id: '82110', name: '限时物品', count: '2' },
+        terms: { remaining: '4', base: '10', price: '7', permitted: true }, held: 'unknown' },
+    ] } } } };
+  });
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const input = text => h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === text)
+    .flatMap(label => h.findAll(label, n => n.tag === 'input'))[0];
+  assert.equal(input('便便每日上限'), undefined);
+  h.click(button(f.root, '查看本轮货架')); await h.flush();
+  assert.deepEqual(calls, ['market']);
+  assert.match(h.textOf(form), /限时物品.*7 便便.*剩余 4 份.*结果待核对/);
+  input('集市自动兑换').props['onUpdate:modelValue'](true); await h.flush();
+  input('最高折扣（折）').props['onUpdate:modelValue'](7.5);
+  input('便便每日上限').props['onUpdate:modelValue'](25);
+  input('限时物品').props['onUpdate:modelValue'](['82110']);
+  form.props.onSubmit({ preventDefault() {} }); await h.flush();
+  const { marketItemIds, marketDungLimit, marketDiscount, marketTicketLimit, marketPineLimit } = f.posts[0].body;
+  assert.deepEqual([...marketItemIds], ['82110']);
+  assert.deepEqual([marketDungLimit, marketDiscount, marketTicketLimit, marketPineLimit], [25, 75, 0, 0]);
+  f.read(async () => ({ data: { ok: true, data: state() } }));
+  f.mount('account-b'); await h.flush();
+  assert.equal(f.store.optionShops['7'], undefined);
+});
+
 test('automation opens the correct shop itself, joins inventory stacks and keeps future placement separate from buying', async () => {
   const f = fixture(); await h.flush();
   const calls = [];
@@ -615,6 +688,69 @@ test('automation opens the correct shop itself, joins inventory stacks and keeps
   assert.deepEqual(f.posts.map(p => p.url), ['/api/ranch/automation']);
   const { cubId, ranchId, shopId, goodsId, currencyId, buyEnabled } = f.posts[0].body;
   assert.deepEqual({ cubId, ranchId, shopId, goodsId, currencyId, buyEnabled }, { cubId: '60002', ranchId: '11', shopId: '6', goodsId: '81', currencyId: '1005', buyEnabled: false });
+});
+
+test('failed market refresh drops old prices but preserves selections, other shops and spending limits', async () => {
+  const f = fixture({ marketItemIds: ['82110'], marketDungLimit: 8 });
+  await h.flush();
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const toggle = h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === '集市自动兑换')[0];
+  const input = h.findAll(toggle, n => n.tag === 'input')[0];
+  const market = { status: 'open', goods: [
+    { id: '201', shelf: '特惠', price: { name: '便便', count: '7' }, reward: { id: '82110', name: '限时物品', count: '2' },
+      terms: { remaining: '4', base: '10', price: '7', permitted: true } },
+  ] };
+  f.read(async () => ({ data: { ok: true, data: { ...state(), shop: { shopId: '5', goods: [] } } } }));
+  await f.store.loadOptions('5');
+  input.props['onUpdate:modelValue'](true);
+  const fetch = () => f.read(async () => ({ data: { ok: true, data: { ...state(), market } } }));
+  for (const failure of [async () => { throw new Error('读取失败'); }, async () => ({ data: { ok: true, data: state() } })]) {
+    fetch();
+    await f.store.loadOptions('7', true);
+    assert.match(h.textOf(form), /限时物品.*7 便便/);
+    f.read(failure);
+    await f.store.loadOptions('7', true);
+    assert.equal(f.store.optionShops['7'], undefined);
+    assert.equal(f.store.optionShops['5'].shopId, '5');
+    assert.doesNotMatch(h.textOf(form), /7 便便/);
+    assert.match(h.textOf(form), /已保存物品 #82110/);
+    assert.ok(f.store.optionError);
+  }
+  assert.equal(f.posts.length, 0);
+  form.props.onSubmit({ preventDefault() {} });
+  await h.flush();
+  const policy = f.posts.at(-1).body;
+  assert.deepEqual([...policy.marketItemIds], ['82110']);
+  assert.equal(policy.marketDungLimit, 8);
+  assert.equal(policy.enabled, false);
+});
+
+test('enabling exchange previews the shelf without enabling automation or spending, and counts unlocked giant cubs', async () => {
+  const f = fixture({ stockCoop: true });
+  await h.flush();
+  const calls = [];
+  const giant = { id: '65002', giantCub: true, name: '巨大鸭幼崽', husbandryType: 1, count: '3' };
+  f.read(async (_url, { params }) => {
+    calls.push(params.view);
+    return { data: { ok: true, data: { ...state(), market: { status: 'closed', goods: [] },
+      cubs: [giant, { ...giant, locked: true }, { ...giant, id: '75001', husbandryType: 2, count: '4' },
+        { ...giant, id: '60002', giantCub: undefined }] } } };
+  });
+  const form = h.findAll(f.root, n => n.tag === 'form')[0];
+  const toggle = h.findAll(form, n => n.tag === 'label' && h.textOf(n).trim() === '集市自动兑换')[0];
+  const input = h.findAll(toggle, n => n.tag === 'input')[0];
+  input.props['onUpdate:modelValue'](true);
+  input.props.onChange({ target: { checked: true } });
+  await h.flush();
+  assert.deepEqual(calls, ['market']);
+  assert.match(h.textOf(form), /集市未开放/);
+  assert.match(h.textOf(form), /未锁定的巨大幼崽.*窝 3.*棚 4/);
+  assert.match(h.textOf(form), /勾选物品.*每日上限/);
+  assert.equal(f.posts.length, 0);
+  input.props['onUpdate:modelValue'](false);
+  input.props.onChange({ target: { checked: false } });
+  await h.flush();
+  assert.deepEqual(calls, ['market']);
 });
 
 test('catalogue failures are retryable and a previous account cannot populate current choices', async () => {
@@ -946,7 +1082,7 @@ test('stocking settings save either type without a budget and keep manual limits
     const element = h.findAll(form, node => node.tag === 'label' && h.textOf(node).trim() === label)[0];
     return element && h.findAll(element, node => node.tag === 'input')[0];
   };
-  assert.match(h.textOf(form), /先放养背包里匹配的幼崽/);
+  assert.match(h.textOf(form), /先放养背包里匹配的普通幼崽/);
   assert.match(h.textOf(form), /栏舍已满、未解锁或状态不明时暂停补齐/);
   function set(label, value) {
     field(label).props['onUpdate:modelValue'](value);
@@ -1060,7 +1196,9 @@ test('smart feed uses a boolean and parks only the stock-grass and matching past
 
   set('智能供草', true);
   await h.flush();
-  assert.match(h.textOf(form), /牧草机用空时.*按机器容量一次补满.*库存不足.*金券补购.*额度不足时先投喂已有的牧草/);
+  assert.match(h.textOf(form), /每台牧草机.*填 0 表示用空再补.*20 份或更少就补满.*库存不足.*金券补购.*额度不足时先投喂已有的牧草/);
+  assert.equal(control('余草不超过多少份时补满').props.min, '0');
+  set('余草不超过多少份时补满', 20);
   assert.match(h.textOf(form), /库存补草规则暂停，指定购买牧草也会暂停/);
   assert.match(h.textOf(form), /指定牧草购买暂停/);
   for (const label of ['每日最多使用', '至少保留牧草', '单次购买数量', '每日最多花费', '至少保留货币']) {
@@ -1078,6 +1216,7 @@ test('smart feed uses a boolean and parks only the stock-grass and matching past
   const policyTools = require('../src/services/ranch-policy');
   const policy = policyTools.normalizePolicy(parked);
   assert.equal(policy.smartFeed, true);
+  assert.equal(policy.smartFeedThreshold, 20);
   assert.deepEqual([policy.grassEnabled, policy.buyEnabled, policy.goodsId, policy.purchaseCount], [true, true, '10001', 4]);
   assert.equal(policyTools.isAutomaticActionEnabled(policy, 'addGrass'), false);
   assert.equal(policyTools.isAutomaticActionEnabled(policy, 'buy'), false);
@@ -1103,6 +1242,7 @@ test('smart feed uses a boolean and parks only the stock-grass and matching past
   await h.flush();
   const restored = policyTools.normalizePolicy(f.posts.at(-1).body);
   assert.equal(restored.smartFeed, false);
+  assert.equal(restored.smartFeedThreshold, 20);
   assert.equal(policyTools.isAutomaticActionEnabled(restored, 'addGrass'), true);
   assert.equal(policyTools.isAutomaticActionEnabled(restored, 'buy'), true);
 });

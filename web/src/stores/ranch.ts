@@ -307,7 +307,7 @@ export const useRanchStore = defineStore('ranch', () => {
       return
     if (!optionState.value || Number(snapshot.serverTime ?? 0) >= Number(optionState.value.serverTime ?? 0))
       optionState.value = snapshot
-    const shop = snapshot.shop
+    const shop = snapshot.market ? { ...snapshot.market, shopId: '7' } : snapshot.shop
     if (shop && Array.isArray(shop.goods))
       optionShops.value = { ...optionShops.value, [shop.shopId]: { ...shop, fetchedAt: Date.now() } }
   }
@@ -334,7 +334,7 @@ export const useRanchStore = defineStore('ranch', () => {
     return task
   }
   async function loadOptions(selectedShop: string, force = false) {
-    if (!accountId.value || !['5', '6'].includes(selectedShop))
+    if (!accountId.value || !['5', '6', '7'].includes(selectedShop))
       return
     const id = accountId.value
     const token = generation
@@ -345,13 +345,19 @@ export const useRanchStore = defineStore('ranch', () => {
     try {
       // Finish the active scene read before asking for another shop.
       await Promise.allSettled([...reads.values()])
-      for (const shop of new Set([selectedShop, '5'])) {
+      for (const shop of new Set(selectedShop === '7' ? ['7'] : [selectedShop, '5'])) {
         if (!current())
           return
-        if (!force && Date.now() - (optionShops.value[shop]?.fetchedAt ?? 0) < 60000)
+        const market = shop === '7'
+        const cached = optionShops.value[shop]
+        const now = Date.now()
+        if (!force && cached && now - cached.fetchedAt < 60000 && (!market || !cached.endsAt || now < cached.endsAt))
           continue
-        const state = await readSnapshot(id, token, 'shop', shop)
-        if (state.sceneRecoveryRequired || String(state.shop?.shopId) !== shop)
+        // A new market round can change both prices and limits. Keep policy selections separate.
+        if (market)
+          delete optionShops.value[shop]
+        const state = market ? await readSnapshot(id, token, 'market', '5') : await readSnapshot(id, token, 'shop', shop)
+        if (state.sceneRecoveryRequired || (market ? !Array.isArray(state.market?.goods) : String(state.shop?.shopId) !== shop))
           throw new Error('商店暂时不可用，请刷新选项')
       }
     }
