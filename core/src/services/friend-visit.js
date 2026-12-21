@@ -20,10 +20,12 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   visitFriendForAutoBad = require('./business-state').wrapBusinessFunction('services/friend-visit.js:visitFriendForAutoBad', visitFriendForAutoBad);
 }
-const { alreadyHarvested, rememberHarvest } = require('./friend-harvest-evidence');
-const { getPlantById } = require('../config/gameConfig');
-const { getPlantBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
-const { getUserState } = require('../utils/network');
+const { cropStamp, alreadyHarvested, rememberHarvest } = require('./friend-harvest-evidence');
+const { getPlantByIdOrSeedId, isSeedItem } = require('../config/gameConfig');
+const { PlantPhase } = require('../config/config');
+const { getCurrentPhase } = require('./plant-phase');
+const { getPlantBlacklist, getFriendBlacklist, getStealDelaySeconds, isAutomationOn, getPauseRemainMs } = require('../models/store');
+const { getUserState, getWs, isConnected } = require('../utils/network');
 const { toNum, toTimeSec, getServerTimeSec, log, logWarn, randomDelay, sleep } = require('../utils/utils');
 const {
     getGovernedRejectionInfo,
@@ -63,6 +65,7 @@ const {
 
 const crypto = require('node:crypto');
 const { strictServerBusinessError, strictBudgetRejection } = require('./operation-error-meta');
+const { HARVEST_CAPACITY_RETRY_MS, isHarvestCapacityRejection } = require('./harvest-capacity');
 const visitDiagnosticSalt = crypto.randomBytes(32);
 const visitDiagnosticWindows = new Map();
 // The optional query and the subsequent write have separate server replies.
@@ -102,6 +105,44 @@ function noteVisitFailure(trace, phase, count, error, details = {}) {
   } catch { /* Observability must not change the operation. */ }
 }
 
+// 仓满属于采摘者。换好友不能恢复容量，换账号也不能继承上个账号的限制。
+const capacityStop = Symbol('friend harvest capacity');
+let harvestHold = null;
+function harvestOwner() {
+  const user = getUserState?.();
+  if (!user?.gid) return '';
+  return JSON.stringify([String(process.env.FARM_ACCOUNT_ID || user.accountId || ''), String(user.gid)]);
+}
+
+function capacityRetryAt() {
+  if (!harvestHold || harvestHold.owner !== harvestOwner()) return 0;
+  const now = Date.now();
+  return harvestHold.until > now && harvestHold.until <= now + HARVEST_CAPACITY_RETRY_MS ? harvestHold.until : 0;
+}
+
+async function collectFromFriend(gid, ids, options, manual = false) {
+  if (!manual && capacityRetryAt()) return capacityStop;
+  const owner = harvestOwner();
+  const socket = getWs?.();
+  const previous = harvestHold;
+  try {
+    const reply = await stealHarvest(gid, ids, options);
+    // 主动清仓后，手动操作已收到果实即可结束这一轮暂停。不能清掉较新的拒绝。
+    if (manual && previous && previous === harvestHold && previous.owner === owner
+      && owner === harvestOwner() && socket === getWs?.() && sumHarvestItemCount(reply).total > 0) harvestHold = null;
+    return reply;
+  } catch (error) {
+    if (!isHarvestCapacityRejection(error)) throw error;
+    if (owner && owner === harvestOwner() && socket === getWs?.() && !capacityRetryAt()) {
+      harvestHold = { owner, until: Date.now() + HARVEST_CAPACITY_RETRY_MS };
+      logWarn('好友', '仓库已满，自动采摘暂停 2 分钟。清理仓库后可手动采摘。', {
+        module: 'friend', event: '好友采摘仓满', result: 'deferred', retryAt: harvestHold.until,
+      });
+    }
+    return capacityStop;
+  }
+}
+
 function nextStealVisitAt(observed, delayed) {
   if (!delayed) return Number(observed) || 0;
   return observed > Date.now() ? Math.min(observed, delayed) : delayed;
@@ -121,7 +162,12 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, 
       if (info) result.stolenNames.push(info.name);
     }
   };
-  try { collect(await stealHarvest(gid, targetLands, { all: false, linkedHarvestGuard: linked?.wireGuard }), targetLands); }
+  const attempt = ids => collectFromFriend(gid, ids, { all: false, linkedHarvestGuard: linked?.wireGuard });
+  try {
+    const reply = await attempt(targetLands);
+    if (reply === capacityStop) return result;
+    collect(reply, targetLands);
+  }
   catch (error) {
     if (!strictServerBusinessError(error)) {
       result.interrupted = true;
@@ -130,7 +176,11 @@ async function stealVisitBatch(gid, targetLands, analysis, trace, lands, myGid, 
       let finalError = error;
       for (const landId of targetLands) {
         if (linked && !linked.current()) break;
-        try { collect(await stealHarvest(gid, [landId], { all: false, linkedHarvestGuard: linked?.wireGuard }), [landId]); }
+        try {
+          const reply = await attempt([landId]);
+          if (reply === capacityStop) return result;
+          collect(reply, [landId]);
+        }
         catch (singleError) {
           if (!strictServerBusinessError(singleError)) {
             result.interrupted = true;
@@ -160,7 +210,7 @@ async function runBatchWithFallback(landIds, batchFn, singleFn, onDeferred = () 
   if (ids.length === 0) return 0;
 
   try {
-    await batchFn(ids);
+    if (await batchFn(ids) === capacityStop) return 0;
     return ids.length;
   } catch (error) {
     if (!strictServerBusinessError(error)) { onDeferred(); return 0; }
@@ -168,7 +218,7 @@ async function runBatchWithFallback(landIds, batchFn, singleFn, onDeferred = () 
     let ok = 0;
     for (const id of ids) {
       try {
-        await singleFn([id]);
+        if (await singleFn([id]) === capacityStop) break;
         ok++;
       } catch (error) {
         if (!strictServerBusinessError(error)) { onDeferred(); break; }
@@ -278,8 +328,10 @@ async function doFriendOperation(gid, opType) {
       const targetLands = analysis.stealable.slice(0, stealCount);
 
       let stolenQty = 0;
+      let full = false;
       const harvest = async ids => {
-        const reply = await stealHarvest(numericGid, ids, { all: false });
+        const reply = await collectFromFriend(numericGid, ids, { all: false }, true);
+        if (reply === capacityStop) { full = true; return capacityStop; }
         const quantity = sumHarvestItemCount(reply).total;
         rememberHarvest(reply, ids, lands, userState.gid, numericGid, quantity);
         stolenQty += quantity;
@@ -287,6 +339,7 @@ async function doFriendOperation(gid, opType) {
       okCount = await runBatchWithFallback(targetLands, harvest, harvest);
 
       reportPrecheckOutcome(canOp, '偷菜', targetLands.length, okCount);
+      if (full && !okCount) return { ok: false, opType, count: 0, message: '仓库已满，请清理后再采摘' };
       if (canOp.inconclusiveOperationId && okCount === 0) return missingReceipt('偷菜');
       if (okCount > 0) {
         recordOperation('steal', stolenQty || okCount);
@@ -304,7 +357,7 @@ async function doFriendOperation(gid, opType) {
 
       return {
         ok: true, opType, count: okCount,
-        message: stolenQty > 0
+        message: full ? '已采摘 ' + okCount + ' 块，仓库已满，剩余地块未继续采摘' : stolenQty > 0
           ? `偷取完成 ${stolenQty} 个（${okCount} 块）`
           : `偷取完成 ${okCount} 块`,
       };
@@ -472,10 +525,9 @@ async function doFriendOperation(gid, opType) {
  * Tracks per-operation counts in the `tally` object.
  * Returns: { acted, entered }
  */
-async function visitFriend(friend, tally, myGid, accountId) {
+async function visitFriend(friend, tally, myGid, accountId, { onlyBad = false, guard = () => true } = {}) {
   const { gid, name } = friend;
-  const diagnosticTrace = visitTrace(gid);
-  let stopVisit = false;
+  if (!guard()) return { acted: false, entered: false };
   const govWarnSeq = captureGovernedWarnSeq();
   let enterReply;
 
@@ -503,6 +555,17 @@ async function visitFriend(friend, tally, myGid, accountId) {
     return { acted: false, entered: false };
   }
 
+  try {
+    if (!guard()) return { acted: false, entered: true };
+    return await handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply });
+  } finally {
+    await leaveFriendFarm(gid);
+  }
+}
+
+async function handleFriendVisit({ gid, name, myGid, accountId, tally, onlyBad, guard, enterReply }) {
+  const diagnosticTrace = visitTrace(gid);
+  let stopVisit = false;
   // 好友实时在场信号（2026-09-22 调研，外部参考仓库逆向 field 6/17）：进门
   // 回包自带"好友此刻在不在农场"与最后上线时刻，统一走 friend-activity
   // 的 noteEnterPresence（at_home / last_online 进活跃表）。
@@ -520,9 +583,8 @@ async function visitFriend(friend, tally, myGid, accountId) {
   if (lands.length === 0) {
     inspectFriendLands(gid, name, []);
     unwatchFriend(gid);
-    await leaveFriendFarm(gid);
     return { acted: false, entered: true, ripeAtMs: 0,
-      stealSettled: !!isAutomationOn('friend_steal') && Array.isArray(enterReply.lands) };
+      stealSettled: !onlyBad && !!isAutomationOn('friend_steal') && Array.isArray(enterReply.lands) };
   }
 
   const inspectResult = inspectFriendLands(gid, name, lands) || {};
@@ -532,9 +594,9 @@ async function visitFriend(friend, tally, myGid, accountId) {
   const actionLogs = [];
 
   // ---- Steal first (highest priority vs water/weed/bug) ----
-  const stealEnabled = !!isAutomationOn('friend_steal');
+  const stealEnabled = !onlyBad && !!isAutomationOn('friend_steal');
   let stealSettled = stealEnabled && !analysis.stealable.length;
-  if (stealEnabled && analysis.stealable.length > 0) {
+  if (stealEnabled && analysis.stealable.length > 0 && !capacityRetryAt()) {
     const canOp = await checkCanOperateRemote(gid, 0x2714); // 10004
     if (canOp.deferred === true) { stopVisit = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate) {
@@ -566,10 +628,10 @@ async function visitFriend(friend, tally, myGid, accountId) {
   }
 
   // ---- Help (weed / bug / water) ----
-  const helpEnabled = !!isAutomationOn('friend_help');
+  const helpEnabled = !onlyBad && !!isAutomationOn('friend_help');
   const expLimitEnabled = !!isAutomationOn('friend_help_exp_limit');
 
-  if (!expLimitEnabled) setCanGetHelpExp(true);
+  if (!onlyBad && !expLimitEnabled) setCanGetHelpExp(true);
 
   if (helpEnabled && !stopVisit) {
     // Skip help if exp limit is reached and we haven't been overridden
@@ -639,22 +701,20 @@ async function visitFriend(friend, tally, myGid, accountId) {
   let putWeedCount = 0;
   const badFailedMsgs = [];
 
-  if (badEnabled && !stopVisit && getBadRemainingTimes() > 0) {
+  if (badEnabled && !stopVisit && guard() && getBadRemainingTimes() > 0) {
     const hasBugTarget = analysis.canPutBug.length > 0 && getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
     const hasWeedTarget = analysis.canPutWeed.length > 0 && getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT) > 0;
     const canPutBug = hasBugTarget ? await checkCanOperateRemote(gid, PUT_BUG_OPERATION_ID) : null;
     if (canPutBug?.deferred === true) stopVisit = true;
-    const canPutWeed = !stopVisit && hasWeedTarget ? await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID) : null;
-    if (canPutWeed?.deferred === true) stopVisit = true;
 
     // Put insects
-    if (!stopVisit && canPutBug?.canOperate && getBadRemainingTimes() > 0) {
+    if (!stopVisit && canPutBug?.canOperate && guard() && getBadRemainingTimes() > 0) {
       const remainingBug = Math.min(
         getRemainingTimes(PUT_BUG_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutBug.slice(0, remainingBug);
-      const result = await putInsectsDetailed(gid, targets);
+      const result = await putInsectsDetailed(gid, targets, guard);
       reportPrecheckOutcome(canPutBug, '放虫', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放虫#${f.landId}:${f.reason}`));
@@ -664,17 +724,21 @@ async function visitFriend(friend, tally, myGid, accountId) {
         putBugCount += okCount;
         badCount += okCount;
       }
-      await randomDelay(500, 1500);
+      if (result.aborted) stopVisit = true;
+      if (!stopVisit && hasWeedTarget && getBadRemainingTimes() > 0 && guard()) await randomDelay(500, 1500);
     }
 
     // Put weeds
-    if (!stopVisit && canPutWeed?.canOperate && getBadRemainingTimes() > 0) {
+    const canPutWeed = !stopVisit && hasWeedTarget && getBadRemainingTimes() > 0 && guard()
+      ? await checkCanOperateRemote(gid, PUT_WEED_OPERATION_ID) : null;
+    if (canPutWeed?.deferred === true) stopVisit = true;
+    if (!stopVisit && canPutWeed?.canOperate && guard() && getBadRemainingTimes() > 0) {
       const remainingWeed = Math.min(
         getRemainingTimes(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT),
         getBadRemainingTimes()
       );
       const targets = analysis.canPutWeed.slice(0, remainingWeed);
-      const result = await putWeedsDetailed(gid, targets);
+      const result = await putWeedsDetailed(gid, targets, guard);
       reportPrecheckOutcome(canPutWeed, '放草', targets.length, result.ok);
       const okCount = result.ok;
       badFailedMsgs.push(...(result.failed || []).map(f => `放草#${f.landId}:${f.reason}`));
@@ -684,7 +748,7 @@ async function visitFriend(friend, tally, myGid, accountId) {
         putWeedCount += okCount;
         badCount += okCount;
       }
-      await randomDelay(500, 1500);
+      if (result.aborted) stopVisit = true;
     }
   }
 
@@ -702,10 +766,10 @@ async function visitFriend(friend, tally, myGid, accountId) {
     });
   }
 
-  await leaveFriendFarm(gid);
   return {
     acted: actionLogs.length > 0,
     retryNeeded: stopVisit,
+    ...(stealEnabled && !stealSettled && capacityRetryAt() ? { capacityRetryAt: capacityRetryAt() } : {}),
     stealSettled,
     entered: true,
     ripeAtMs,
@@ -735,22 +799,42 @@ async function visitFriend(friend, tally, myGid, accountId) {
 // 启用；失败忽略（多半已被主人收走）。自然成熟的常规偷收仍走 PREARM 布防。
 
 const fastLaneInFlight = new Map(); // gid -> Promise
-const fastLaneRecent = new Map(); // gid -> Map<landId, at>（防推送回声重复开火）
+const fastLaneRecent = new Map(); // gid -> Map<landId, { at, stamp, cancelled }>
 
-function fastLaneRipeLandIds(lands, host, actor = getUserState()?.gid) {
+function fastLaneRipeLandIds(lands, host, actor = getUserState()?.gid, accountId = process.env.FARM_ACCOUNT_ID || '') {
   const serverSec = getServerTimeSec();
-  const delay = getStealDelaySeconds(process.env.FARM_ACCOUNT_ID || '');
+  const delay = getStealDelaySeconds(accountId);
+  const excluded = new Set(getPlantBlacklist(accountId));
   const ids = [];
-  for (const land of Array.isArray(lands) ? lands : []) {
+  const seen = new Set();
+  const skip = new Set();
+  const updates = Array.isArray(lands) ? lands : [];
+  for (const land of updates) {
+    const id = toNum(land?.id);
+    const parent = toNum(land?.master_land_id);
+    if (seen.has(id) || (parent && parent !== id)) skip.add(id);
+    seen.add(id);
+    for (const child of land?.slave_land_ids || []) skip.add(toNum(child));
+  }
+  for (const land of updates) {
     const plant = land && land.plant;
     const phases = plant && plant.phases;
     const landId = toNum(land && land.id);
-    if (!landId || !Array.isArray(phases) || phases.length === 0) continue;
-    if (alreadyHarvested(plant, actor, host, landId)) continue;
+    if (!Number.isSafeInteger(landId) || landId <= 0 || skip.has(landId)
+      || !Array.isArray(phases) || !phases.length) continue;
+    // A compact push can omit stealable. A negative flag sent by the server
+    // must still veto the push even if its maturity timestamp is in the past.
+    if (Object.hasOwn(plant, 'stealable') && !plant.stealable) continue;
+    const raw = toNum(plant.id);
+    const config = getPlantByIdOrSeedId(raw);
+    const seed = toNum(config?.seed_id) || toNum(plant.seed_id) || (isSeedItem(raw) ? raw : 0);
+    if (excluded.has(seed) || alreadyHarvested(plant, actor, host, landId)) continue;
     const last = phases[phases.length - 1];
     const begin = toTimeSec(last?.begin_time ?? last?.beginTime);
-    // 已成熟（最后阶段开始时刻已过）且植株还在 = 可偷窗口
-    if (begin > 0 && begin + delay <= serverSec) ids.push(landId);
+    if (!(begin > 0 && begin + delay <= serverSec)) continue;
+    if ((toNum(last.phase) || toNum(last.phase_id))
+      && getCurrentPhase([last], false, '', toNum(config?.id) || raw)?.phase !== PlantPhase.MATURE) continue;
+    ids.push(landId);
   }
   return ids;
 }
@@ -770,7 +854,7 @@ function fastLaneDailyText(got, targets, lands) {
   for (const land of Array.isArray(lands) ? lands : []) {
     const landId = toNum(land && land.id);
     if (!targets.includes(landId)) continue;
-    const name = String(getPlantById(toNum(land && land.plant && land.plant.id))?.name || '').trim();
+    const name = String(getPlantByIdOrSeedId(toNum(land && land.plant && land.plant.id))?.name || '').trim();
     if (name && !seen.has(name)) {
       seen.add(name);
       names.push(name);
@@ -786,28 +870,60 @@ function fastLaneDailyText(got, targets, lands) {
 async function fastLaneSteal(gid, lands) {
   if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
   const id = toNum(gid);
-  if (!id || !isPriorityGid(id)) return;
-  // 在线闸门（用户定标）：离线时失败率高、也无施肥竞速意义
-  if (!friendActivity.isFriendOnlineRecently(id)) return;
-  const ripeIds = fastLaneRipeLandIds(lands, id);
-  if (ripeIds.length === 0) return;
-  // 防重复：3 秒内已开火过的地块不再发（我们自己偷完的推送回声会被这里挡住）
+  if (!Number.isSafeInteger(id) || id <= 0 || !isPriorityGid(id)) return;
+  const socket = getWs();
+  const actor = String(getUserState()?.gid || '');
+  const account = () => process.env.FARM_ACCOUNT_ID || getUserState()?.accountId || '';
+  const accountId = account();
+  const current = () => socket && socket === getWs() && isConnected()
+    && /^[1-9]\d*$/.test(actor) && actor !== String(id)
+    && actor === String(getUserState()?.gid) && account() === accountId;
+  const eligible = () => current() && !capacityRetryAt() && isPriorityGid(id) && friendActivity.isFriendOnlineRecently(id)
+    && getPauseRemainMs(accountId) <= 0 && isAutomationOn('friend', accountId)
+    && isAutomationOn('friend_steal', accountId) && !getFriendBlacklist(accountId).includes(id);
+  if (!eligible()) return;
+  const ripeIds = fastLaneRipeLandIds(lands, id, actor, accountId);
   const recent = fastLaneRecent.get(id) || new Map();
   const now = Date.now();
-  for (const [landId, at] of recent) if (now - at > 3_000) recent.delete(landId);
-  const targets = ripeIds.filter(landId => !recent.has(landId));
-  if (targets.length === 0) return;
-  targets.forEach(landId => recent.set(landId, now));
+  // Older sessions saved a bare timestamp. Keep the three-second cooldown
+  // even when a newer partial push cancels a queued plot before dispatch.
+  for (const [landId, prior] of recent) {
+    if (now - (prior.at ?? prior) > 3_000) recent.delete(landId);
+  }
+  const stamps = new Map();
+  for (const land of Array.isArray(lands) ? lands : []) {
+    const landId = toNum(land?.id);
+    const stamp = cropStamp(land?.plant);
+    stamps.set(landId, stamp);
+    const prior = recent.get(landId);
+    if (prior && typeof prior === 'object' && (prior.stamp !== stamp || !ripeIds.includes(landId)))
+      prior.cancelled = true;
+  }
+  const queued = new Map();
+  for (const landId of ripeIds) {
+    if (recent.has(landId)) continue;
+    const ticket = { at: now, stamp: stamps.get(landId), cancelled: false };
+    recent.set(landId, ticket);
+    queued.set(landId, ticket);
+  }
+  if (!queued.size) return;
   fastLaneRecent.set(id, recent);
 
   // 串行化：同好友同一时刻只 1 个在途 Harvest，后到的地块并进下一次
   const prev = fastLaneInFlight.get(id) || Promise.resolve();
   const chain = () => prev.catch(() => undefined).then(async () => {
-    if (getPauseRemainMs(process.env.FARM_ACCOUNT_ID || '') > 0) return;
     try {
-      const reply = await stealHarvest(id, targets, { all: false });
+      if (!eligible()) return;
+      const allowed = new Set(fastLaneRipeLandIds(lands, id, actor, accountId));
+      const targets = [...queued.keys()].filter(landId => {
+        const ticket = queued.get(landId);
+        return !ticket.cancelled && recent.get(landId) === ticket && allowed.has(landId);
+      });
+      if (!targets.length) return;
+      const reply = await collectFromFriend(id, targets, { all: false });
+      if (!current() || reply === capacityStop) return;
       const got = sumHarvestItemCount(reply);
-      rememberHarvest(reply, targets, lands, getUserState()?.gid, id, got.total);
+      rememberHarvest(reply, targets, lands, actor, id, got.total);
       const qty = got.total || targets.length;
       recordOperation('steal', qty);
       log('好友', `[重点] 快车道偷菜成功：${targets.length} 块（推送直达，未进门）`, {
@@ -815,8 +931,8 @@ async function fastLaneSteal(gid, lands) {
         actions: [`偷${targets.length}`], mode: 'fast_lane', result: 'ok',
         ...(got.detail ? { stealItems: got.detail } : {}),
       });
-      recordEvent(process.env.FARM_ACCOUNT_ID || '', 'info', 'steal', fastLaneDailyText(got, targets, lands));
-      void sellAllFruits().catch(() => {});
+      recordEvent(accountId, 'info', 'steal', fastLaneDailyText(got, targets, lands));
+      if (eligible()) void sellAllFruits().catch(() => {});
     } catch { /* 已被主人收走等预期失败，静默 */ }
   });
   const run = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'
@@ -841,6 +957,9 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     ? options.preEnter
     : null;
   let enterReply;
+
+  const resumeAt = capacityRetryAt();
+  if (resumeAt && !preEnter?.enterReply) return { acted: false, entered: false, capacityRetryAt: resumeAt };
 
   // 本次结果携带实际 Enter 结局与发起代次（'real'=本次真实 Enter，'reused'=
   // 复用哨兵预进门，epoch 为该次 Enter 的代次）：暂停状态机据此区分
@@ -926,7 +1045,7 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
 
   // Steal
   let stealSettled = false;
-  if (analysis.stealable.length > 0 && (!linked || linked.current())) {
+  if (analysis.stealable.length > 0 && !capacityRetryAt() && (!linked || linked.current())) {
     const canOp = await checkCanOperateRemote(gid, 0x2714, linked ? { requireConfirmation: true } : undefined); // 10004
     if (canOp.deferred === true) { stealAttemptFailed = true; noteVisitFailure(diagnosticTrace, 'precheck', analysis.stealable.length, null); }
     if (canOp.canOperate && (!linked || linked.current())) {
@@ -979,7 +1098,8 @@ async function visitFriendForSteal(friend, tally, myGid, accountId, options = {}
     acted: actionLogs.length > 0,
     entered: true,
     ripeAtMs,
-    retryNeeded: stealAttemptFailed && isPriorityGid(gid),
+    retryNeeded: stealAttemptFailed && !capacityRetryAt() && isPriorityGid(gid),
+    ...(!stealSettled && capacityRetryAt() ? { capacityRetryAt: capacityRetryAt() } : {}),
     stealSettled,
     enterOutcome,
     enterEpoch,
@@ -1211,7 +1331,8 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
         return;
       }
       try {
-        const put = await putFn(gid, targets);
+        const put = await putFn(gid, targets, guard);
+        if (put?.aborted) result.aborted = true;
         reportPrecheckOutcome(canOp, kind === 'bug' ? '放虫' : '放草', targets.length, put?.ok || 0);
         if (put && put.ok > 0) {
           result[kind] += put.ok;
@@ -1226,11 +1347,12 @@ async function placeAutoBadItems(gid, analysis, tally, impl = {}) {
     } catch {
       result.reasons.push(`${kind}_error`);
     }
-    await randomDelay(500, 1500);
+    if (kind === 'bug' && !result.aborted && analysis?.canPutWeed?.length && badRemaining() > 0
+      && remainingFor(PUT_WEED_OPERATION_ID, BAD_DAILY_LIMIT) > 0) await randomDelay(500, 1500);
   };
 
   await place('bug', analysis && analysis.canPutBug, PUT_BUG_OPERATION_ID, putInsects, 'putBug');
-  await place('weed', analysis && analysis.canPutWeed, PUT_WEED_OPERATION_ID, putWeeds, 'putWeed');
+  if (!result.aborted) await place('weed', analysis && analysis.canPutWeed, PUT_WEED_OPERATION_ID, putWeeds, 'putWeed');
 
   log('好友', `在线自动捣乱 → 放虫${result.bug}/放草${result.weed}${result.reasons.length ? `（${result.reasons.join(',')}）` : ''}`, {
     module: 'friend',
@@ -1374,8 +1496,13 @@ module.exports = {
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState, restoreContainer } = require('./business-state');
   const { plots } = require('./friend-harvest-evidence');
-  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent, plots }), value => {
+  registerDataState('services/friend-visit.js', () => ({ fastLaneRecent, plots, harvestHold }), value => {
+      harvestHold = value.harvestHold ?? null;
       restoreContainer(fastLaneRecent, value.fastLaneRecent);
       restoreContainer(plots, value.plots ?? new Map());
-  }, { idle: () => fastLaneInFlight.size === 0, });
+  }, { idle: () => fastLaneInFlight.size === 0, optionalKeys: ['plots', 'harvestHold'],
+    validate({ harvestHold: hold }) {
+      if (hold != null && (typeof hold.owner !== 'string' || !hold.owner || !Number.isSafeInteger(hold.until)
+        || Object.keys(hold).some(key => key !== 'owner' && key !== 'until'))) throw new Error('Invalid harvest hold');
+    } });
 }

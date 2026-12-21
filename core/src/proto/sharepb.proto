@@ -30,3 +30,8 @@ message ClaimShareRewardRequest {
 message ClaimShareRewardReply {
     repeated corepb.Item items = 1;  // 奖励物品列表
 }
+
+message BlackPlumShareRequest {
+    int32 field_1 = 1;
+    int32 field_4 = 4;
+}

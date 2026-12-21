@@ -270,7 +270,7 @@ test('complete upgrade requires the same eligible facility and a known elapsed t
     assert.equal(model.normalizeState(raw, NOW).facilities[0].upgrade.status, 'not_available');
 });
 
-test('only the reviewed coop upgrade task has a facility navigation target', () => {
+test('早期鸡窝升级任务仍能定位窝，其他类型的任务没有升级入口', () => {
     const raw = fixture();
     raw.tasks.task_info.growth_tasks.push({ id: '300018', task_type: 4, is_unlocked: true, total_progress: '2', progress: '1', rewards: [] });
     const tasks = model.normalizeState(raw, NOW).tasks;
@@ -302,7 +302,7 @@ test('buy cross-checks current shop, discounts, max count and exact BigInt affor
 test('giant cub mappings require a verified species, husbandry type and the exact locked or available item', () => {
     const raw = fixture();
     const supported = model.metadata.animals.filter(row => row.giant_cub_item_id);
-    assert.equal(supported.length, 27);
+    assert.equal(supported.length, 35);
     assert.equal(new Set(supported.map(row => row.giant_cub_item_id)).size, supported.length);
     for (const animal of supported) {
         const itemId = String(animal.giant_cub_item_id);
@@ -409,4 +409,287 @@ test('shop zero timestamps are not quantities or active free discounts', () => {
     goods.discount_price = '-1';assert.throws(() => model.normalizeState(raw, NOW), /物品数量必须是非负整数/);
     goods.discount_price = '3';goods.is_display_countdown = true;goods.end_time = '-62135596800';
     assert.equal(model.normalizeState(raw, NOW).shop.goods[0].available, false);
+});
+
+test('批量收获和生产按目标集合核对，栏舍或货架顺序变化不使确认失效', () => {
+    const { planIdentity } = require('../src/services/ranch-operation-receipt');
+    const raw = fixture();
+    const coop = raw.cells.facilities[0].ranch;
+    coop.animals.push({ ...coop.animals[0], animal_inst_id: 8, slot_index: 3 });
+    coop.animal_count = 2;
+    coop.shelves.push({ ...coop.shelves[0], slot_index: 3 });
+    const all = action => planIdentity(model.planAction(action, { all: true }, raw, NOW));
+    for (const action of ['harvest', 'produce']) {
+        const token = all(action);
+        coop.animals.reverse();
+        coop.shelves.reverse();
+        assert.equal(all(action), token);
+        const key = action === 'harvest' ? 'can_harvest' : 'can_deliver';
+        coop.animals[0][key] = false;
+        assert.notEqual(all(action), token);
+        coop.animals[0][key] = true;
+    }
+    const token = all('harvest');
+    coop.shelves[0].slot_index = 4;
+    assert.notEqual(all('harvest'), token);
+});
+
+test('闪耀成体的两种真实背包标记均保护装扮，手动选择与批量出售只允许普通产物', () => {
+    const raw = fixture();
+    const product = (uid, mark) => ({ id: '2060002', count: '1', uid, item_detail: { ranch_product: mark },
+        show: { sells: [{ id: '1007', count: '2800' }] } });
+    raw.bag = dto('GetBagReply', { global_scene_id: 2, physical_items: [product('101', { shine_item: '67002' }),
+        product('102', { glow: { color: { id: 2, score: 70 } } }), product('103', { weight_x10: 70 })] });
+    const state = model.normalizeState(raw, NOW);
+    assert.deepEqual(state.inventory.map(x => x.canSell), [false, false, true]);
+    assert.deepEqual(model.planAction('sell', { all: true }, raw, NOW).payload.items.map(i => i.uid), ['103']);
+    assert.deepEqual(model.planAction('sell', { autoProducts: true }, raw, NOW).payload.items.map(i => i.uid), ['103']);
+    const sell = uid => model.planAction('sell', { uid, itemId: '2060002', count: 1 }, raw, NOW);
+    assert.equal(sell('103').payload.items[0].uid, '103');
+    for (const uid of ['101', '102']) assert.throws(() => sell(uid), { code: 'RANCH_STATE_CHANGED' });
+});
+
+test('集市识别便便的公元元年空时间，锁定、过期、临期和其他负数分别扣除', () => {
+    const make = (count, expire_time, locked = false) => ({ id: '7002', count, expire_time, is_locked: locked });
+    const sec = Math.floor(NOW / 1000);
+    const raw = fixture();
+    const emptyTime = String(Date.parse('0001-01-01T00:00:00Z') / 1000);
+    raw.bag.physical_items = [make(310, emptyTime), make(11, emptyTime, true), make(50, sec - 10), make(30, sec + 2),
+        make(3, sec + 120), make(1, 0), make(4, -2), make(7, -1), make(9, '-62135596801')];
+    raw.bag.virtual_items = [{ ...make(17, emptyTime), id: '1008' }, { ...make(19, emptyTime), id: '1007' }];
+    assert.deepEqual(model.balance(raw.bag, '7002', NOW), { resourceKey: 'item:7002', state: 'known',
+        total: '425', available: '314', locked: '11', expired: '100', untimed: '310' });
+    for (const id of ['1007', '1008']) assert.equal(model.balance(raw.bag, id, NOW).available, '0');
+    assert.equal(model.balance(raw.bag, '7002').available, '414');
+    raw.bag.physical_items.push(make(1, 'invalid'));
+    assert.throws(() => model.balance(raw.bag, '7002', NOW));
+});
+
+test('筛选集市商品按各自币种核算，松果用尽后继续兑换便便货架的两种限购化肥', () => {
+    const { inspect } = require('../src/services/ranch-market');
+    const policy = { marketAllGoods: false, marketItemIds: ['80011', '80012', '1007'], marketDiscount: 100,
+        marketPerItem: 5, marketDungLimit: 1000, marketTicketLimit: 0, marketPineLimit: 400 };
+    const bag = { global_scene_id: 2, physical_items: [{ id: '7002', count: 75, expire_time: '-62135596800' }],
+        virtual_items: [{ id: '1008', count: 9500 }] };
+    const currencies = ['7002', '1008'].map(id => ({ id, ...model.balance(bag, id, NOW) }));
+    const cards = [['1008', '80011', '750', '4'], ['7002', '80011', '3', '2'], ['1008', '80012', '2850', '2'],
+        ['7002', '80012', '12', '1'], ['1008', '80013', '5400', '2'], ['1008', '1007', '80', '0']];
+    const goods = cards.map(([currency, reward, price, remaining], i) => ({
+        available: remaining !== '0', terms: { id: String(i + 1), currency, reward, pack: '1', base: price, price, remaining },
+    }));
+    const state = { market: { status: 'open', goods }, currencies };
+    const usage = { 'exchange:1008': '400', 'exchange:7002': '0' };
+    for (const [id, expected] of [['2', 2], ['4', 1]]) {
+        const order = inspect(policy, state, usage).selected.input;
+        assert.equal(order.terms.currency, '7002');
+        assert.deepEqual([order.goodsId, order.count], [id, expected]);
+        usage['exchange:7002'] = String(Number(usage['exchange:7002']) + Number(order.terms.price) * expected);
+        for (const card of goods) if (card.terms.reward === order.terms.reward) card.rewardHeld = true;
+    }
+    assert.equal(inspect(policy, state, usage).selected, undefined);
+    assert.deepEqual(usage, { 'exchange:1008': '400', 'exchange:7002': '18' });
+});
+
+test('牧场新动物连通幼崽商店、普通与巨大产物、对应窝棚和实际解锁状态', () => {
+    const rows = [
+        [10030, 60017, '小熊猫', '小熊猫崽', '窝', 69], [10031, 60018, '穿山甲', '穿山甲崽', '窝', 72],
+        [10032, 70013, '袋鼠', '小袋鼠', '棚', 75], [10033, 70014, '猴子', '小猴崽', '棚', 77],
+        [10034, 60019, '雉鸡', '雉鸡蛋', '窝', 79], [10035, 60020, '安哥拉兔', '兔毛', '窝', 82],
+        [10036, 70015, '长颈鹿', '长颈鹿崽', '棚', 85], [10037, 70016, '羚羊', '羚羊崽', '棚', 87],
+    ];
+    const config = require('../src/config/gameConfig');
+    for (const [id, animalId, name, produce, room, level] of rows) {
+        const raw = fixture();
+        raw.shop = dto('ShopInfoReply', { goods_list: [{ id, item_id: animalId, item_count: 1, price: 1777, conds: [{ type: 3, param: level }] }] });
+        const [card] = model.normalizeState(raw, NOW).shop.goods;
+        assert.deepEqual([card.reward.name, card.requiredLevel, card.available, card.price.id, card.price.count],
+            [name, String(level), false, '1007', '1777']);
+        const a = card.animal;
+        assert.deepEqual([card.produce.name, card.produce.count, card.product.name, card.product.count], [produce, '30', name, '1']);
+        assert.equal(a.husbandry_type, room);
+        assert.equal(a.max_produce_count, 2);
+        assert.equal(a.giant_cub_item_id, animalId + 5000);
+        assert.equal(a.byproduct_item.count, 30);
+        for (const [item, label] of [[animalId, name], [a.giant_cub_item_id, '巨大' + name + '幼崽'],
+            [a.product_item.id, name], [a.byproduct_item.id, produce],
+            [a.product_item.id + 5000, '巨大' + name], [a.byproduct_item.id + 5000, '巨大' + produce]]) {
+            assert.equal(config.getItemById(item)?.name, label);
+            assert.equal(config.getItemById(item)?.catalogOnly, true);
+        }
+        const input = { shopId: 5, goodsId: String(id), count: 1 };
+        assert.throws(() => model.planAction('buy', input, raw, NOW));
+        raw.shop.goods_list[0].unlocked = true;
+        assert.deepEqual(model.planAction('buy', input, raw, NOW).payload.goods_id, String(id));
+        raw.shop.goods_list[0].item_id = String(animalId + 5000);
+        assert.throws(() => model.planAction('buy', input, raw, NOW));
+    }
+});
+
+test('经验表以外由本人的整组解锁条件给出等级下界，无货不等于未解锁', () => {
+    const raw = fixture();
+    const offers = model.metadata.goods.filter(x => x.shop_id === 5);
+    const last = model.metadata.levels.at(-1);
+    const exp = { id: '1102', count: String(last.exp + 1) };
+    raw.bag.virtual_items.push(exp);
+    const show = at => dto('ShopInfoReply', { goods_list: offers.map(x => ({ id: x.id, item_id: x.item_id,
+        unlocked: x.ranch_level <= at, price: 30000, item_count: 1, limit_count: 3, bought_num: 3,
+        conds: [{ type: 3, param: x.ranch_level }] })).reverse() });
+    assert.equal(offers.length, 36);
+    for (const [at, level, mark, next] of [[65, 65, '', '羊驼'], [67, 67, '羊驼', '小熊猫'],
+        [72, 72, '穿山甲', '袋鼠'], [77, 77, '猴子', '雉鸡'], [84, 82, '安哥拉兔', '长颈鹿'],
+        [85, 85, '长颈鹿', '羚羊'], [87, 87, '羚羊', undefined], [95, 87, '羚羊', undefined]]) {
+        raw.shop = show(at);
+        const state = model.normalizeState(raw, NOW);
+        assert.equal(state.level, level);
+        assert.equal(state.levelState, 'minimum');
+        assert.equal(state.levelCub || '', mark);
+        assert.equal(state.currentExp, null);
+        assert.equal(state.neededExp, null);
+        assert.equal(state.shop.unlocks.next?.name, next);
+        assert.equal(state.shop.unlocks.total, 36);
+        assert(state.shop.goods.every(x => !x.available));
+    }
+    for (const mutate of [list => list.pop(), list => list.push(list[0]),
+        list => { list[0].item_id = '1'; }, list => { list[1].conds[0].param = '99'; },
+        list => { list[1].conds = []; }, list => { list[0].conds.push(list[0].conds[0]); },
+        list => { list[3].unlocked = false; }]) {
+        raw.shop = show(87);
+        mutate(raw.shop.goods_list);
+        const state = model.normalizeState(raw, NOW);
+        assert.equal(state.shop.unlocks, undefined);
+        assert.equal(state.level, last.level);
+        assert.equal(state.levelCub, undefined);
+    }
+    raw.shop = show(87);
+    raw.shopId = '6';
+    assert.equal(model.normalizeState(raw, NOW).level, last.level);
+    raw.shopId = '5';
+    exp.count = String(last.exp);
+    assert.equal(model.normalizeState(raw, NOW).level, last.level);
+    exp.count = String(last.exp - 1);
+    const lower = model.normalizeState(raw, NOW);
+    assert.equal(lower.level, last.level - 1);
+    assert.equal(lower.levelState, 'known');
+    assert.equal(BigInt(lower.neededExp) - BigInt(lower.currentExp), 1n);
+});
+
+test('窝、棚、牧草机的 2 至 10 级任务分别指向对应建筑，不改变牧场主等级', () => {
+    const raw = fixture();
+    raw.bag.virtual_items.push({ id: '1102', count: '9000000' });
+    const rows = raw.tasks.task_info.growth_tasks = [];
+    for (const [name, moduleType, ids] of [
+        ['窝', 6, [300018, 300035, 300052, 300071, 300090, 300102, 300116, 300131, 300144]],
+        ['棚', 7, [300055, 300062, 300069, 300081, 300096, 300109, 300126, 300139, 300152]],
+        ['牧草机', 8, [300023, 300039, 300057, 300076, 300093, 300106, 300121, 300136, 300149]],
+    ]) {
+        ids.forEach((id, i) => {
+            rows[0] = { id: String(id), group: '2001', task_type: 4, desc: name + (i % 2 ? '升级至' : '升至') + (i + 2) + '级',
+                total_progress: String(i + 2), progress: String(i + 1), is_unlocked: true };
+            const state = model.normalizeState(raw, NOW);
+            const task = state.tasks.find(t => t.id === String(id));
+            assert.equal(state.level, 65);
+            assert.equal(state.levelCap, 90);
+            assert.deepEqual([task.upgradeFacilityModuleType, task.upgradeFacilityLevel, task.ranchLevelTarget], [moduleType, i + 2, undefined]);
+        });
+    }
+    const valid = rows[0];
+    for (const patch of [{ desc: '棚升至10级' }, { task_type: 5 }, { group: '2002' }, { total_progress: '11' }, { id: '300150' }]) {
+        rows[0] = { ...valid, ...patch };
+        assert(!model.taskList(raw.tasks).some(x => x.upgradeFacilityModuleType || x.ranchLevelTarget));
+    }
+});
+
+test('成长任务只按已解锁的有效进度抬高下界，90 级单独显示满级', () => {
+    const raw = fixture();
+    const exp = { id: '1102', count: '9000000' };
+    raw.bag.virtual_items.push(exp);
+    const levelTask = (id, goal) => ({ id: String(id), group: '2001', task_type: 4, desc: '等级提升至' + goal + '级',
+        total_progress: String(goal), progress: String(goal - 1), is_unlocked: true });
+    const show = (...tasks) => {
+        raw.tasks.task_info.growth_tasks = tasks;
+        return model.normalizeState(raw, NOW);
+    };
+    const ids = [300129, 300132, 300134, 300137, 300140, 300142, 300145, 300147, 300150, 300153, 300155, 300157, 300159];
+    ids.forEach((id, i) => {
+        const target = 66 + 2 * i;
+        const task = levelTask(id, target);
+        const before = show(task);
+        assert.equal(before.level, target - 1);
+        assert.equal(before.levelState, 'minimum');
+        const done = show({ ...task, progress: String(target) });
+        assert.equal(done.level, target);
+        assert.equal(done.levelFromTask, true);
+        assert.equal(done.levelState, target === 90 ? 'max' : 'minimum');
+        assert.equal(done.currentExp, null);
+        assert.equal(done.neededExp, null);
+    });
+    const row = levelTask(300159, 90);
+    for (const patch of [{ is_claimed: true }, { is_unlocked: false }, { progress: '91' }, { task_type: 5 },
+        { group: '3001' }, { total_progress: '89' }, { desc: '牧草机升至10级' }, { id: '300160' }])
+        assert.equal(show({ ...row, ...patch }).level, 65);
+    assert.equal(show(row, levelTask(300157, 88)).level, 65);
+    delete raw.shop;
+    raw.cubUnlocks = { last: { level: 82, name: '安哥拉兔' }, next: { level: 85 } };
+    assert.equal(show(row).level, 82);
+    assert.equal(show(levelTask(300153, 84)).level, 83);
+    assert.equal(show(levelTask(300150, 82)).level, 82);
+    exp.count = '5222000';
+    assert.equal(show(row).level, 65);
+    exp.count = '461545';
+    assert.equal(show(row).level, 32);
+});
+
+test('有闪耀来源的货架副产物按当前报价出售，未把同源装扮和可放养幼崽算进去', () => {
+    const raw = fixture();
+    const expected = ['闪耀鸭', '闪耀鹅', '闪耀兔子', '闪耀火鸡'];
+    const rows = expected.map((_, i) => {
+        const id = String(1060002 + i);
+        return { id, uid: String(201 + i), count: '3', item_detail: { ranch_product: {
+            src_item_id: id, src_animal_id: String(60002 + i), shine_item: String(67002 + i), shine_weight: 20 + i,
+        } }, show: { sells: [{ id: '1007', count: String(5 + i) }] } };
+    });
+    raw.bag = dto('GetBagReply', { global_scene_id: 2, physical_items: [
+        ...rows, { ...rows[0], uid: '211', id: '2060002' }, { ...rows[2], uid: '212', id: '67004' },
+        { ...rows[1], uid: '213', id: '60003' }, { ...rows[3], uid: '214', id: '65005' },
+    ] });
+    const items = model.normalizeState(raw, NOW).inventory;
+    assert.deepEqual(items.filter(x => x.canSell).map(x => x.shineSource), expected);
+    for (const input of [{ all: true }, { autoProducts: true }]) {
+        const plan = model.planAction('sell', input, raw, NOW);
+        assert.deepEqual(plan.costItems.map(x => x.shineSource), expected);
+        assert.deepEqual(plan.expectedRewards.map(x => x.count), ['15', '18', '21', '24']);
+        assert.deepEqual(plan.payload.items, rows.map(({ id, uid, count }) => ({ id, uid, count })));
+    }
+    const one = model.planAction('sell', { itemId: '1060004', uid: '203', count: 1 }, raw, NOW);
+    assert.equal(one.costItems[0].shineSource, expected[2]);
+    assert.equal(one.expectedRewards[0].count, '7');
+});
+
+test('闪耀副产物的来源冲突、装扮、锁定和条件价格不会绕过出售校验', () => {
+    const raw = fixture();
+    const product = { src_item_id: '1060004', src_animal_id: '60004', shine_item: '67004', shine_weight: 12 };
+    const row = { id: '1060004', uid: '301', count: '3', item_detail: { ranch_product: product },
+        show: { sells: [{ id: '1007', count: '7' }] } };
+    const bad = [
+        { is_locked: true }, { locked: true }, { show: {} }, { show: { sells: [{ id: '1007', count: '0' }] } },
+        { show: { ...row.show, cond_sells: row.show.sells } }, { show: { ...row.show, sell_cond: [{}] } },
+        { id: '2060004' }, { id: '1060003' }, { id: '67004' },
+        { detail: { ranch_product: { ...product, shine_item: '67005' } } },
+        ...[{ shine_item: '0' }, { shine_item: '67003' }, { src_animal_id: '60005' },
+            { src_item_id: '2060004' }, { src_item_id: '0' }, { src_animal_id: '0' },
+            { glow: { active: 2 } }, { glow: {} }, { shine_weight: -1 }, { shine_weight: 'bad' }]
+            .map(change => ({ item_detail: { ranch_product: { ...product, ...change } } })),
+    ];
+    for (const change of bad) {
+        raw.bag = { global_scene_id: 2, physical_items: [{ ...row, ...change }], virtual_items: [] };
+        assert.equal(model.normalizeState(raw, NOW).inventory[0].canSell, false);
+        for (const input of [{ autoProducts: true }, { all: true }]) {
+            assert.throws(() => model.planAction('sell', input, raw, NOW), { code: 'RANCH_NO_ELIGIBLE_TARGET' });
+        }
+        assert.throws(() => model.planAction('sell', { uid: '301', itemId: change.id || row.id, count: 1 }, raw, NOW),
+            { code: 'RANCH_STATE_CHANGED' });
+    }
+    raw.bag = { global_scene_id: 2, physical_items: [{ ...row, item_detail: undefined, detail: row.item_detail }],
+        virtual_items: [{ ...row, uid: '303' }] };
+    assert.deepEqual(model.normalizeState(raw, NOW).inventory.map(x => x.canSell), [true, false]);
 });

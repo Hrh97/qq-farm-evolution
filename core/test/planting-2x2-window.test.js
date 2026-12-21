@@ -57,8 +57,10 @@ async function plantReplyFor(landIds, seedId) {
       ...landIds.slice(1).map(id => ({ id, master_land_id: master })),
     ];
   } else {
-    land = landIds.map(id => ({ id }));
+    const plant = require('../src/config/gameConfig').getPlantBySeedId(seedId);
+    land = landIds.map(id => ({ id, plant: { id: plant.id } }));
   }
+  if (state.changeReply) land = state.changeReply(land);
   return { body: types.PlantReply.encode(types.PlantReply.create({ land })).finish() };
 }
 
@@ -69,7 +71,15 @@ require.cache[networkPath] = mockModule(networkPath, {
     const { types } = require('../src/utils/proto');
     const request = types.PlantRequest.decode(payload);
     const item = request.items && request.items[0];
-    return plantReplyFor(item.land_ids.map(Number), Number(item.seed_id));
+    if (request.items.length === 1) return plantReplyFor(item.land_ids.map(Number), Number(item.seed_id));
+    const land = [];
+    for (const row of request.items) {
+      const seed = Number(row.seed_id);
+      assert.equal(row.land_ids.length, 1);
+      await plantReplyFor(row.land_ids.map(Number), seed);
+      land.push({ id: Number(row.land_ids[0]), plant: { id: require('../src/config/gameConfig').getPlantBySeedId(seed).id } });
+    }
+    return { body: types.PlantReply.encode({ land }).finish() };
   },
   getUserState: () => ({ accountId: 'fixture-account', level: 200, gold: 1_000_000 }),
   getWsErrorState: () => null,
@@ -97,6 +107,8 @@ require.cache[analyticsPath] = mockModule(analyticsPath, {
 });
 require.cache[storePath] = mockModule(storePath, {
   getPlantingStrategy: () => state.strategy,
+  getPauseRemainMs: () => state.paused ? 10000 : 0,
+  isAutomationOn: key => ['farm', 'harvest', 'plant'].includes(key),
   getPreferredSeed: () => 0,
   getBagSeedSkip: () => [], getBagSeedPriority: () => [],
   getBagSeedFallbackStrategy: () => 'level',
@@ -146,6 +158,26 @@ async function loadService() {
   await require('../src/utils/proto').loadProto();
   return require('../src/services/planting-service');
 }
+
+test('四格播种逐项验证主从关系，允许乱序，拒绝重复、跨组和错误作物', async t => {
+  const planting = await loadService();
+  const group = { masterLandId: 5, landIds: [5, 6, 1, 2] };
+  t.after(() => { delete state.changeReply; });
+  state.changeReply = rows => [...rows.reverse(), { id: 9 }];
+  assert.deepEqual((await planting.plant2x2Seed(SEED_2X2, group)).occupiedLandIds, group.landIds);
+  for (const change of [
+    rows => [...rows, rows[1]],
+    ([master, ...rows]) => [{ ...master, plant: { id: DOGTAIL_PLANT } }, ...rows],
+    ([master, ...rows]) => [{ ...master, slave_land_ids: [...master.slave_land_ids, 9] }, ...rows],
+    rows => [...rows, { id: 9, master_land_id: 5 }],
+    rows => [...rows, { id: 9, slave_land_ids: [1] }],
+    ([master, ...rows]) => [{ ...master, master_land_id: 9 }, ...rows],
+    ([master, child, ...rows]) => [master, { ...child, master_land_id: 7 }, ...rows],
+  ]) {
+    state.changeReply = change;
+    await assert.rejects(planting.plant2x2Seed(SEED_2X2, group), /未确认 2x2/);
+  }
+});
 
 test('远期成熟的组合不预留：空地立即按 1x1 普通种植', async () => {
   const planting = await loadService();
@@ -437,3 +469,50 @@ test('全生长中不消耗等待期限：期限自首次圈住空地起算，�
 });
 
 test.after(() => fs.rmSync(DATA_DIR, { recursive: true, force: true }));
+
+test('黑布林只在普通自动巡田缺种时补给，先验空地，到账重读库存后再播种', async t => {
+  const planting = await loadService();
+  state.prioritize2x2 = false;
+  const api = require('../src/services/farm-api');
+  const q = require('../src/services/qingmei-activity');
+  const initial = [emptyLand(1)];
+  let fresh = initial, attempts = 0, delivery = true;
+  t.mock.method(api, 'getAllLands', async () => ({ lands: fresh }));
+  const seeds = [{ seedId: 20017, count: 12, requiredLevel: 1, plantSize: 1 }];
+  t.mock.method(q, 'plantingDecision', () => ({
+    seed: 20017, expectedPlant: 1020017, ready: () => true,
+    replenish: async (ready, emptyField) => {
+      if (!ready() || !await emptyField()) return false;
+      attempts++;
+      if (delivery) state.bagSeeds = seeds;
+      return true;
+    },
+  }));
+  const run = async (opts, prior = []) => {
+    state.calls = [];
+    state.bagSeeds = prior;
+    return planting.autoPlantEmptyLands([], [1], initial, opts);
+  };
+  const live = { automatic: true, allowEventPurchase: true };
+  for (const opts of [{}, { automatic: true }, { ...live, ownQuietPriority: true }, { ...live, bagOnly: true }])
+    await run(opts);
+  await run(live, seeds);
+  assert.equal(attempts, 0);
+  assert.deepEqual(state.calls, [{ seedId: 20017, landIds: [1] }]);
+  for (fresh of [[], [growingLand(1, fakeNowSec + 60)], [{ id: 1, unlocked: false }],
+    [{ ...emptyLand(1), master_land_id: 2 }], [emptyLand(1), emptyLand(1)]]) await run(live);
+  fresh = initial;
+  state.paused = true;
+  await run(live);
+  assert.equal(attempts, 0);
+  state.paused = false;
+  delivery = false;
+  await run(live);
+  assert.equal(attempts, 1);
+  assert.deepEqual(state.calls, []);
+  delivery = true;
+  const planted = await run(live);
+  assert.equal(attempts, 2);
+  assert.equal(planted.plantedCount, 1);
+  assert.deepEqual(state.calls, [{ seedId: 20017, landIds: [1] }]);
+});

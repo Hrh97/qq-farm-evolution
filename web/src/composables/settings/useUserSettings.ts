@@ -1,7 +1,9 @@
+import type { OfflineConfigSavePayload } from '@/stores/setting'
 import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import api from '@/api'
-import { useSettingStore } from '@/stores/setting'
+import { useAccountStore } from '@/stores/account'
+import { createDefaultOfflineReminder, useSettingStore } from '@/stores/setting'
 import { useUserStore } from '@/stores/user'
 
 interface DeviceProtocolConfig {
@@ -106,6 +108,7 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   const offlineSaving = ref(false)
   const offlineTesting = ref(false)
   const deviceProtocolLoading = ref(false)
+  const deviceProtocolReady = ref(false)
   const deviceProtocolSaving = ref(false)
 
   const passwordForm = ref({
@@ -121,21 +124,11 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   const selectedDevicePreset = ref('')
   const deviceProtocolForm = ref<DeviceProtocolConfig>({ ...DEFAULT_DEVICE_PROTOCOL })
 
-  const localOffline = ref({
-    channel: 'smtp',
-    reloginUrlMode: 'none',
-    endpoint: '',
-    token: '',
-    title: '',
-    msg: '',
-    offlineDeleteSec: 0,
-    smtpHost: '',
-    smtpPort: 465,
-    smtpUser: '',
-    smtpPass: '',
-    senderName: '',
-    recipientEmail: '',
-    emailContent: '',
+  const accountStore = useAccountStore()
+  const localOffline = ref<OfflineConfigSavePayload>({
+    ...createDefaultOfflineReminder(),
+    accountId: '',
+    scope: 'user',
   })
 
   const channelOptions = [
@@ -251,15 +244,27 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
     deviceProtocolForm.value.deviceModel = preset.config.deviceModel
   }
 
+  function completeDeviceConfig(config: unknown): config is DeviceProtocolConfig {
+    if (!config || typeof config !== 'object' || Array.isArray(config))
+      return false
+    const fields = config as Record<string, unknown>
+    return Object.entries(DEFAULT_DEVICE_PROTOCOL).every(([name, fallback]) => typeof fields[name] === typeof fallback)
+  }
+
   async function fetchDeviceProtocol() {
+    if (deviceProtocolLoading.value || deviceProtocolSaving.value)
+      return
     deviceProtocolLoading.value = true
+    deviceProtocolReady.value = false
     try {
       const { data } = await api.get('/api/user/device-protocol')
-      if (data?.ok)
+      if (data?.ok === true && completeDeviceConfig(data.config)) {
         applyDeviceProtocolConfig(data.config)
+        deviceProtocolReady.value = true
+      }
     }
-    catch (e) {
-      console.error('加载设备协议配置失败', e)
+    catch {
+      deviceProtocolReady.value = false
     }
     finally {
       deviceProtocolLoading.value = false
@@ -267,6 +272,8 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   }
 
   async function handleSaveDeviceProtocol() {
+    if (deviceProtocolLoading.value || deviceProtocolSaving.value || !deviceProtocolReady.value)
+      return
     deviceProtocolSaving.value = true
     try {
       const payload = {
@@ -279,7 +286,12 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
         imei: String(deviceProtocolForm.value.imei || '').trim(),
       }
       const { data } = await api.post('/api/user/device-protocol', payload)
-      if (data?.ok) {
+      if (data?.ok && !completeDeviceConfig(data.config)) {
+        deviceProtocolReady.value = false
+        showAlert('设备设置回执不完整，请重新读取后核对', 'danger')
+        return
+      }
+      if (data?.ok === true) {
         applyDeviceProtocolConfig(data.config)
         showAlert('设备协议配置已保存', 'primary')
       }
@@ -297,14 +309,14 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
   }
 
   function syncLocalOfflineSettings() {
-    if (settings.value?.offlineReminder) {
-      localOffline.value = JSON.parse(JSON.stringify(settings.value.offlineReminder))
-    }
+    const { offlineLoadedFor, offlineAccountReminder, offlineReminder } = settings.value
+    const accountId = String(accountStore.currentAccountId || '')
+    const ready = accountId === offlineLoadedFor
+    const selected = ready ? offlineAccountReminder || offlineReminder : createDefaultOfflineReminder()
+    localOffline.value = { ...selected, scope: ready && offlineAccountReminder ? 'account' : 'user', accountId }
   }
 
-  watch(settings, () => {
-    syncLocalOfflineSettings()
-  }, { deep: true })
+  watch(() => [settings.value.offlineReminder, settings.value.offlineAccountReminder, settings.value.offlineLoadedFor], syncLocalOfflineSettings, { immediate: true })
 
   async function handleChangePassword() {
     if (!passwordForm.value.old || !passwordForm.value.new) {
@@ -341,48 +353,46 @@ export function useUserSettings(showAlert: (message: string, type?: AlertType) =
     }
   }
 
-  async function handleSaveOffline() {
-    offlineSaving.value = true
-    try {
-      const res = await settingStore.saveOfflineConfig(localOffline.value)
-
-      if (res.ok) {
-        showAlert('下线提醒设置已保存', 'primary')
-      }
-      else {
-        showAlert(`保存失败: ${res.error || '未知错误'}`, 'danger')
-      }
+  async function submitOffline(test: boolean) {
+    if (offlineTesting.value || offlineSaving.value)
+      return
+    const config = { ...localOffline.value }
+    if (!test && config.scope === 'user' && Number(config.offlineDeleteSec) > 0) {
+      if (!window.confirm(`所有本人账号离线达到 ${config.offlineDeleteSec} 秒后将自动删除。确认保存吗？`))
+        return
+      config.confirmed = true
     }
-    finally {
-      offlineSaving.value = false
-    }
-  }
-
-  async function handleTestOffline() {
-    offlineTesting.value = true
+    const busy = test ? offlineTesting : offlineSaving
+    busy.value = true
     try {
-      const { data } = await api.post('/api/settings/offline-reminder/test', localOffline.value)
-      if (data?.ok) {
-        showAlert('测试消息发送成功', 'primary')
+      const res = await settingStore.saveOfflineConfig(config, test)
+      if (res.stale)
+        return
+      if (!res.ok) {
+        showAlert(res.error || '操作失败', 'danger')
+        return
       }
-      else {
-        showAlert(`测试失败: ${data?.error || '未知错误'}`, 'danger')
-      }
+      const saved = { account: '当前账号已使用独立提醒', inherit: '当前账号已恢复默认提醒', user: '默认提醒已保存' }
+      showAlert(test ? '测试消息发送成功' : saved[config.scope], 'primary')
     }
     catch (e: any) {
-      const msg = e?.response?.data?.error || e?.message || '请求失败'
-      showAlert(`测试失败: ${msg}`, 'danger')
+      if (String(accountStore.currentAccountId || '') === config.accountId)
+        showAlert(e?.response?.data?.error || '请求失败，请检查推送设置', 'danger')
     }
     finally {
-      offlineTesting.value = false
+      busy.value = false
     }
   }
+
+  const handleSaveOffline = () => submitOffline(false)
+  const handleTestOffline = () => submitOffline(true)
 
   return {
     passwordSaving,
     offlineSaving,
     offlineTesting,
     deviceProtocolLoading,
+    deviceProtocolReady,
     deviceProtocolSaving,
     passwordForm,
     deviceProtocolPresetOptions,

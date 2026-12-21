@@ -53,15 +53,14 @@ test('bag seed safety through real DTO, planting entry points and Plant codec', 
         assert.equal(service, 'gamepb.plantpb.PlantService');
         assert.equal(method, 'Plant');
         const request = types.PlantRequest.decode(payload);
-        assert.equal(request.items.length, 1);
         const item = request.items[0];
-        const call = { seedId: Number(item.seed_id), landIds: item.land_ids.map(Number) };
+        assert.ok(request.items.every(row => Number(row.seed_id) === Number(item.seed_id) && row.land_ids.length === 1));
+        const call = { seedId: Number(item.seed_id), landIds: request.items.flatMap(row => row.land_ids.map(Number)) };
         state.calls.push(call); // The attempt has already crossed the transport boundary.
         if (state.calls.length === state.failAt) throw new Error(state.error);
         if (state.calls.length === state.malformedAt) return { body: Buffer.from([0x0A, 0xFF]) };
-        return { body: types.PlantReply.encode(types.PlantReply.create({
-          land: call.landIds.map(id => ({ id })),
-        })).finish() };
+        const rows = call.landIds.map(id => ({ id, plant: { id: config.getPlantBySeedId(call.seedId).id } }));
+        return { body: types.PlantReply.encode({ land: state.reply(rows) }).finish() };
       },
     });
     const warehouse = require('../src/services/warehouse');
@@ -78,12 +77,55 @@ test('bag seed safety through real DTO, planting entry points and Plant codec', 
     const config = require('../src/config/gameConfig');
     const { auditBagSeedCoverage } = require('../src/services/seed-catalog-audit');
     function reset(items, failAt = 0, error = 'reply lost after send') {
-      Object.assign(state, { items, calls: [], failAt, malformedAt: 0, error, shopCalls: 0 });
+      Object.assign(state, { items, calls: [], failAt, malformedAt: 0, error, shopCalls: 0, reply: rows => rows });
     }
     const twoSeeds = () => [{ id: 20002, count: 3 }, { id: 20003, count: 2 }];
     const autoPlant = () => planting.autoPlantEmptyLands([], [1, 2, 3],
       [1, 2, 3].map(id => ({ id, unlocked: true })));
 
+    await t.test('independent single crops share a single Plant dispatch and one receipt per footprint', async () => {
+      reset(twoSeeds());
+      const result = await autoPlant();
+      assert.equal(state.calls.length, 1);
+      assert.deepEqual([...state.calls[0].landIds].sort(), [1, 2, 3]);
+      assert.equal(result.plantedCount, 3);
+      assert.equal(state.shopCalls, 0);
+    });
+    await t.test('one Plant with reordered, incomplete or conflicting rows credits only independent matches', async () => {
+      for (const reply of [
+        ([a, b, c]) => [c, a],
+        ([a, b, c]) => [c, { ...b, plant: { id: 1 } }, a],
+        ([a, b, c]) => [b, c, a, b],
+        ([a, b, c]) => [a, c, { ...b, master_land_id: 77 }],
+        ([a, b, c]) => [a, c, { ...b, land_size: 2 }],
+        ([a, b, c]) => [a, c, b, { id: 88, slave_land_ids: [b.id] }],
+        ([a, b, c]) => [{ id: 88, master_land_id: b.id }, c, b, a],
+      ]) {
+        reset(twoSeeds());
+        state.reply = reply;
+        const result = await autoPlant();
+        assert.deepEqual(state.calls, [{ seedId: 20002, landIds: [1, 2, 3] }]);
+        assert.deepEqual(result.plantedLands, [1, 3]);
+        assert.equal(result.plantedCount, 2);
+        assert.equal(result.occupiedCount, 2);
+        assert.equal(state.shopCalls, 0);
+      }
+    });
+    await t.test('last single seed also needs a unique matching crop before any fallback', async () => {
+      for (const reply of [
+        () => [], ([row]) => [row, row], () => [{ id: 1 }],
+        ([row]) => [{ ...row, id: 3 }], ([row]) => [{ ...row, plant: { id: 1 } }],
+        ([row]) => [{ ...row, slave_land_ids: [2, 3, 4] }],
+      ]) {
+        reset([{ id: 20002, count: 1 }, { id: 20003, count: 2 }]);
+        state.reply = reply;
+        const result = await autoPlant();
+        assert.deepEqual(state.calls, [{ seedId: 20002, landIds: [1] }]);
+        assert.equal(result.plantedCount, 0);
+        assert.deepEqual(result.plantedLands, []);
+        assert.equal(state.shopCalls, 0);
+      }
+    });
     await t.test('first sent request loses its reply: no next land, seed or shop fallback', async () => {
       reset(twoSeeds(), 1);
       const result = await autoPlant();

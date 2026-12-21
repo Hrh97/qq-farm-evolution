@@ -8,9 +8,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   claimDailyReward = require('./business-state').wrapBusinessFunction('services/task.js:claimDailyReward', claimDailyReward);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  claimAllIllustratedRewards = require('./business-state').wrapBusinessFunction('services/task.js:claimAllIllustratedRewards', claimAllIllustratedRewards);
-  // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
-  getTicketBalanceFromBag = require('./business-state').wrapBusinessFunction('services/task.js:getTicketBalanceFromBag', getTicketBalanceFromBag);
+  readIllustratedLevels = require('./business-state').wrapBusinessFunction('services/task.js:readIllustratedLevels', readIllustratedLevels);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   checkAndClaimActives = require('./business-state').wrapBusinessFunction('services/task.js:checkAndClaimActives', checkAndClaimActives);
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
@@ -28,7 +26,7 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
  * 功能：
  * - 扫描并领取每日/成长/主线任务
  * - 处理每日/每周活跃奖励
- * - 领取图鉴奖励（点券）
+ * - 核对并领取作物与变异图鉴的等级奖励
  * - 响应任务推送通知进行实时领取
  */
 const { isAutomationOn, getPauseRemainMs } = require('../models/store');
@@ -44,6 +42,7 @@ const { summarizeRewards } = require('./item-amounts');
 // ---- 状态 ----
 
 let checking = false;
+let books = {};
 let pendingTaskClaim = null;
 let taskSystemInitialized = false;
 let taskClaimDoneDateKey = '';
@@ -120,44 +119,14 @@ async function claimDailyReward(type, pointIds) {
   return types.ClaimDailyRewardReply.decode(body);
 }
 
-async function claimAllIllustratedRewards() {
-  if (!types.ClaimAllRewardsV2Request || !types.ClaimAllRewardsV2Reply) {
-    return { items: [], bonus_items: [] };
-  }
-  const request = types.ClaimAllRewardsV2Request.encode(
-    types.ClaimAllRewardsV2Request.create({ only_claimable: true })
-  ).finish();
-  const { body } = await sendMsgAsync(
-    'gamepb.illustratedpb.IllustratedService',
-    'ClaimAllRewardsV2',
-    request,
-    20000,
-    // 无可领奖励时服务器返回业务错误属预期结果，不计入异常降速阈值
-    // （网络超时/断线仍照常计入）。与 activity.js 的 discoveryProbe 同机制。
-    { breakerExemptBusinessError: true }
-  );
-  return types.ClaimAllRewardsV2Reply.decode(body);
-}
-
-/**
- * 从背包获取点券余额（物品 ID=1002）
- * 注意：旧实现找的是 ID=500，而物品目录里点券是 1002（500 根本不存在），
- * 导致该函数恒返回 0，图鉴奖励「领到多少点券」永远算成 0。
- */
-async function getTicketBalanceFromBag() {
-  try {
-    const { getBag, getBagItems } = require('./warehouse');
-    const bag = await getBag();
-    const items = getBagItems(bag);
-    for (const item of items || []) {
-      if (toNum(item && item.id) === 1002) {
-        return Math.max(0, toNum(item && item.count));
-      }
-    }
-    return 0;
-  } catch {
-    return 0;
-  }
+async function readIllustratedLevels(type, claim = false) {
+  if (type !== 1 && type !== 2) throw new Error('农场图鉴类型无效');
+  const request = types.IllustratedTypeRequest.encode({ type }).finish();
+  const { body } = await sendMsgAsync('gamepb.illustratedpb.IllustratedService',
+    claim ? 'ClaimAllRewardsV2' : 'GetIllustratedLevelListV2', request, 20000,
+    // 无可领/等级未达等业务拒绝属预期结果，不计入异常降速阈值；网络错误仍照常计入。
+    { breakerExemptBusinessError: true });
+  return (claim ? types.ClaimAllRewardsV2Reply : types.GetIllustratedLevelListV2Reply).decode(body);
 }
 
 // ---- 任务格式化 ----
@@ -342,67 +311,72 @@ async function checkAndClaimActives(actives) {
 // ---- 图鉴奖励处理 ----
 
 // 图鉴奖励的服务端红点通知（IllustratedRewardRedDotNotifyV2）是有值的触发源：
-// 服务端只在真的有可领图鉴奖励时才推。之前这里每轮巡查都无条件跑一次
-// checkAndClaimIllustratedRewards()，每次要发 1 次 ClaimAllRewardsV2 + 2 次
-// 背包读取（领奖前后各读一次点券余额），是 60s 请求预算的最大占用者，
-// 直接把牧场挤到「本轮请求预算不足」。
-// 改成：默认只认红点推送触发 + 每天一次兜底轮询（防止推送丢失）。
+// 服务端只在真的有可领图鉴奖励时才推。每轮巡查都无条件读图鉴等级/领取会占用
+// 60s 请求预算；这里默认只认红点推送触发 + 每 6 小时一次兜底轮询（防止推送丢失），
+// 等级核对与领取回执校验交给 farm-illustrated-rewards。
 let illustratedRedDotPending = false;
-let illustratedLastCheckDayKey = '';
-let illustratedLastCheckAt = 0;
 let illustratedLastAttemptAt = 0;
-let illustratedChecking = false;
 const ILLUSTRATED_FALLBACK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 function onIllustratedRedDot() {
   illustratedRedDotPending = true;
-  if (illustratedChecking) return;
-  // 红点推送到达即尝试领取；失败不重试，等下一次推送或每日兜底。
+  // 红点推送到达即尝试领取；失败不重试，等下一次推送或兜底轮询。
   void checkAndClaimIllustratedRewards('red_dot').catch(() => false);
 }
 
 async function checkAndClaimIllustratedRewards(trigger = 'poll') {
-  if (illustratedChecking) return false;
   const now = Date.now();
   const sinceLastAttempt = now - (illustratedLastAttemptAt || 0);
   const dueByFallback = sinceLastAttempt >= ILLUSTRATED_FALLBACK_INTERVAL_MS;
   // 红点触发不需要满足兜底间隔；兜底触发必须真的到期（或有待处理的红点）。
   if (trigger !== 'red_dot' && !illustratedRedDotPending && !dueByFallback) return false;
 
-  illustratedChecking = true;
+  const { getWs, getUserState } = require('../utils/network');
+  const socket = getWs?.();
+  const owner = String(getUserState?.()?.gid || '');
+  if (!socket || !/^[1-9]\d*$/.test(owner)) return false;
+  if (books.owner !== owner) books = { owner, crop: {}, mutant: {} };
+  const scope = books;
+  const day = getDateKey();
+  const active = () => scope === books && isConnected() && getWs() === socket
+    && String(getUserState()?.gid) === owner && isAutomationOn('task') && getPauseRemainMs() <= 0 && day === getDateKey();
+  if (!active() || scope.checking || (scope.day === day && now >= scope.at && now - scope.at < 60000)) return false;
   illustratedRedDotPending = false;
   illustratedLastAttemptAt = now;
+  Object.assign(scope, { day, at: now, checking: true });
+  let claimed = false;
   try {
-    if (getPauseRemainMs() > 0) return false;
-    const reply = await claimAllIllustratedRewards();
-    const allItems = [
-      ...(Array.isArray(reply && reply.items) ? reply.items : []),
-      ...(Array.isArray(reply && reply.bonus_items) ? reply.bonus_items : []),
-    ];
-    // 领取成功的判定改用回包内容：无可领奖励时服务端返回业务错误或空列表，
-    // 不会走到这里；有内容即说明领到了。点券数量直接按回包里的 ID=1002 累加，
-    // 不必再读背包 —— 背包读取是 60s 预算里的大户。
-    if (allItems.length === 0) return false;
-
-    illustratedLastCheckDayKey = getDateKey();
-    const ticketGain = allItems.reduce((sum, item) => {
-      const id = toNum(item && item.id);
-      return id === 1002 ? sum + Math.max(0, toNum(item && item.count)) : sum;
-    }, 0);
-
-    log('任务', `领取成功: 点券${ticketGain}`, {
-      module: 'task', event: '图鉴奖励', result: 'ok', scope: 'illustrated', count: allItems.length,
-    });
-
-    taskClaimDoneDateKey = getDateKey();
-    taskClaimLastAt = Date.now();
-    recordOperation('taskClaim', 1);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    illustratedChecking = false;
-  }
+    for (const [type, key, name] of [[1, 'crop', '作物'], [2, 'mutant', '变异']]) {
+      if (!active()) break;
+      const state = scope[key];
+      const pending = !!state.pending;
+      let result;
+      try {
+        result = await require('./farm-illustrated-rewards').checkBook(state, {
+          active, read: () => readIllustratedLevels(type), claim: () => readIllustratedLevels(type, true),
+        });
+      } catch (error) {
+        if (active() && !state.pending && !isTransientError(error))
+          logWarn('任务', name + '图鉴等级读取失败', { module: 'task', event: '图鉴查询', result: 'error', scope: key });
+      }
+      if (!active()) break;
+      if (!pending && state.pending)
+        logWarn('任务', name + '图鉴领取回执不完整，将先核对原等级', { module: 'task', event: '图鉴奖励', result: 'unknown', scope: key });
+      if (!result) continue;
+      if (result.reconciled) {
+        log('任务', name + '图鉴原领取等级已确认', { module: 'task', event: '图鉴奖励', result: 'reconciled', scope: key });
+        continue;
+      }
+      log('任务', name + '图鉴领取成功：' + summarizeRewards(result.items, getItemById), {
+        module: 'task', event: '图鉴奖励', result: 'ok', scope: key, count: result.count,
+      });
+      taskClaimDoneDateKey = day;
+      taskClaimLastAt = Date.now();
+      recordOperation('taskClaim', 1);
+      claimed = true;
+    }
+    return claimed;
+  } finally { scope.checking = false; }
 }
 
 // ---- 任务领取 ----
@@ -591,6 +565,9 @@ function initTaskSystem() {
 function cleanupTaskSystem() {
   taskSystemInitialized = false;
   pendingTaskClaim = null;
+  books = { owner: books.owner, crop: { ...books.crop }, mutant: { ...books.mutant } };
+  illustratedRedDotPending = false;
+  illustratedLastAttemptAt = 0;
   networkEvents.off('taskInfoNotify', onTaskInfoNotify);
   networkEvents.off('ranchSceneRestored', onRanchSceneRestored);
   taskScheduler.clearAll();
@@ -735,11 +712,12 @@ function bindTaskSessionState() {
 // Persistent-session data capsule. No handles, functions or in-flight work.
 if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   const { registerDataState } = require('./business-state');
-  registerDataState('services/task.js', () => ({ checking, taskClaimDoneDateKey, taskClaimLastAt, pendingTaskClaim, taskSystemInitialized }), value => {
+  registerDataState('services/task.js', () => ({ checking, books, taskClaimDoneDateKey, taskClaimLastAt, pendingTaskClaim, taskSystemInitialized }), value => {
       checking = value.checking;
+      books = value.books || {};
       taskClaimDoneDateKey = value.taskClaimDoneDateKey;
       taskClaimLastAt = value.taskClaimLastAt;
       pendingTaskClaim = value.pendingTaskClaim;
       taskSystemInitialized = value.taskSystemInitialized;
-  }, { idle: () => !checking, bind: bindTaskSessionState, });
+  }, { idle: () => !checking && !books.checking, bind: bindTaskSessionState, });
 }

@@ -69,3 +69,80 @@ test('未指定目标时在发起请求时绑定当时的账号和面板会话',
   assert.equal(f.configs[0].headers.get('x-account-id'), 'synthetic-A');
   assert.equal(f.configs[0].headers.get('x-admin-token'), 'synthetic-authorization');
 });
+
+test('下线提醒保存和测试在发送前切号均取消，不把旧凭据带到新账号', async () => {
+  for (const probe of [true, false]) {
+    const f = fixture();
+    Object.assign(f.store.settings, { offlineAccountId: 'synthetic-A', offlineLoadedFor: 'synthetic-A' });
+    const pending = f.store.saveOfflineConfig({
+      scope: 'account', accountId: 'synthetic-A', channel: 'smtp', title: '账号离线',
+    }, probe);
+    await f.entered;
+    f.selected.value = 'synthetic-B';
+    f.storageSelected.value = 'synthetic-B';
+    f.release();
+    await assert.rejects(pending, /所选账号已变化/);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('恢复默认只发范围和原账号，不回传默认提醒中的凭据', async () => {
+  const f = fixture({ delay: false });
+  Object.assign(f.store.settings, { offlineAccountId: 'synthetic-A', offlineLoadedFor: 'synthetic-A' });
+  const result = await f.store.saveOfflineConfig({
+    scope: 'inherit', accountId: 'synthetic-A', channel: 'smtp', smtpPass: 'unused',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(f.writes, [{ account: 'synthetic-A', body: { accountId: 'synthetic-A', scope: 'inherit' } }]);
+});
+
+test('微信提醒只有完整读取后才可写，保存期间屏蔽重复保存和试发，残缺回执必须重新读取', async () => {
+  const alerts = [];
+  const writes = [];
+  let reply;
+  let resolveWrite;
+  const api = {
+    async get() { return { data: reply }; },
+    post(url, body) {
+      writes.push([url, JSON.parse(JSON.stringify(body))]);
+      return new Promise(resolve => { resolveWrite = data => resolve({ data }); });
+    },
+  };
+  const filename = path.join(WEB, 'src/composables/settings/useWxLoginReminder.ts');
+  const mod = evaluateModule(fs.readFileSync(filename, 'utf8'), name => ({
+    vue, '@/api': { __esModule: true, default: api },
+  })[name], filename);
+  const controls = mod.useWxLoginReminder((message, type) => alerts.push({ message, type }), () => []);
+  const source = { ...controls.reminderConfig.value, enabled: true, advanceMinutes: 35 };
+  for (const data of [{ ok: false }, { ok: true, config: {} }, { ok: true, config: { ...source, enabled: 'false' } }]) {
+    reply = data;
+    await controls.fetchReminderConfig();
+    await controls.handleSaveReminder();
+    await controls.handleTestReminder();
+    assert.equal(controls.configReady.value, false);
+    assert.equal(writes.length, 0);
+  }
+  reply = { ok: true, config: source };
+  await controls.fetchReminderConfig();
+  assert.equal(controls.configReady.value, true);
+  controls.reminderConfig.value.advanceMinutes = 40;
+  const pending = controls.handleSaveReminder();
+  assert.equal(controls.configSaving.value, true);
+  await controls.handleSaveReminder();
+  await controls.handleTestReminder();
+  await controls.fetchReminderConfig();
+  assert.equal(controls.reminderConfig.value.advanceMinutes, 40);
+  assert.deepEqual(writes, [['/api/user/wx-login-reminder/config', { ...source, advanceMinutes: 40 }]]);
+  resolveWrite({ ok: true, config: { enabled: true } });
+  await pending;
+  assert.equal(controls.configReady.value, false);
+  assert.equal(alerts.at(-1).type, 'danger');
+  await controls.handleSaveReminder();
+  assert.equal(writes.length, 1);
+  await controls.fetchReminderConfig();
+  const confirmed = controls.handleSaveReminder();
+  resolveWrite({ ok: true, config: source });
+  await confirmed;
+  assert.equal(alerts.at(-1).type, 'primary');
+  assert.equal(controls.configReady.value, true);
+});

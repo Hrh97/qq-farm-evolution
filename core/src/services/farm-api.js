@@ -32,11 +32,11 @@ if (globalThis.process?.env?.FARM_SESSION_BUSINESS === '1') {
   // eslint-disable-next-line no-func-assign -- Preserve the hoisted function and its existing recursive callers.
   buyGoods = require('./business-state').wrapBusinessFunction('services/farm-api.js:buyGoods', buyGoods);
 }
-const { sendMsgAsync: nativeSendMsgAsync, getUserState } = require('../utils/network');
+const { sendMsgAsync: nativeSendMsgAsync, getUserState, networkEvents, getWs } = require('../utils/network');
 const ownQuietPriority = require('./own-quiet-priority');
 const sendMsgAsync = ownQuietPriority.wrapSend(nativeSendMsgAsync);
 const { types, waitForProtoReady } = require('../utils/proto');
-const { toLong, sleep } = require('../utils/utils');
+const { toLong } = require('../utils/utils');
 const Long = require('long');
 
 /**
@@ -235,25 +235,44 @@ async function insecticide(landIds) {
  * @returns {number} 成功施肥次数
  */
 async function fertilize(landIds, fertilizerId = NORMAL_FERTILIZER_ID) {
-  let successCount = 0;
-  for (const landId of landIds) {
-    try {
-      await sendFertilizerRequest(landId, fertilizerId);
-      successCount++;
-    } catch {
-      break;
+  if (!landIds.length) return 0;
+  if (landIds.length > 1) return (await fertilizeBatch(landIds, fertilizerId)).count;
+  try {
+    const ws = getWs?.();
+    const reply = await sendFertilizerRequest(landIds, fertilizerId);
+    if (reply?.body?.length) {
+      try {
+        const { updates } = require('./farm-batch').fertilizerReceipt(reply.body, landIds, fertilizerId);
+        publishFertilizerUpdate(ws, updates);
+      } catch { /* Older single-plot acknowledgements can omit land details. */ }
     }
-    // 多地施肥时加入间隔避免请求过快
-    if (landIds.length > 1) {
-      await sleep(200, 600);
-    }
-  }
-  return successCount;
+    return 1;
+  } catch { return 0; }
 }
 
-function sendFertilizerRequest(landId, fertilizerId) {
+// Do not infer success from the number of submitted ids or count a slave
+// plot twice. A partial receipt is final for this dispatch.
+async function fertilizeBatch(landIds, fertilizerId) {
+  const ids = [...new Set(landIds)];
+  if (!ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)
+    || ![NORMAL_FERTILIZER_ID, ORGANIC_FERTILIZER_ID].includes(fertilizerId))
+    throw new Error('施肥目标或肥料类型无效');
+  const ws = getWs?.();
+  const { body } = await sendFertilizerRequest(ids, fertilizerId);
+  const receipt = require('./farm-batch').fertilizerReceipt(body, ids, fertilizerId);
+  publishFertilizerUpdate(ws, receipt.updates);
+  return receipt;
+}
+
+function publishFertilizerUpdate(ws, updates) {
+  if (!ws || ws !== getWs?.() || !updates.length) return;
+  try { networkEvents?.emit('ownFertilized', updates); }
+  catch { /* Never retry a confirmed expense because a local observer failed. */ }
+}
+
+function sendFertilizerRequest(landIds, fertilizerId) {
   const payload = types.FertilizeRequest.encode(types.FertilizeRequest.create({
-    land_ids: [toLong(landId)],
+    land_ids: landIds.map(id => toLong(id)),
     fertilizer_id: toLong(fertilizerId)
   })).finish();
   // 逐块施肥以首次业务拒绝收尾（肥料不足/地块已施）属预期结果，
@@ -262,11 +281,14 @@ function sendFertilizerRequest(landId, fertilizerId) {
 }
 
 async function fertilizeOrganicOnce(landId) {
-  const { body } = await sendFertilizerRequest(landId, ORGANIC_FERTILIZER_ID);
-  return types.FertilizeReply.decode(body);
+  const ws = getWs?.();
+  const { body } = await sendFertilizerRequest([landId], ORGANIC_FERTILIZER_ID);
+  const reply = require('./farm-batch').decodeFertilizer(body);
+  const updates = (reply.land || []).filter(land => Number(land.id) === Number(landId));
+  if (updates.length === 1) publishFertilizerUpdate(ws, updates);
+  return reply;
 }
 
-/** 铲除植物 */
 async function removePlant(landIds) {
   const payload = types.RemovePlantRequest.encode(types.RemovePlantRequest.create({
     land_ids: landIds.map(id => toLong(id))
@@ -347,6 +369,7 @@ module.exports = {
   NORMAL_FERTILIZER_ID,
   ORGANIC_FERTILIZER_ID,
   fertilizeOrganicOnce,
+  fertilizeBatch,
   setOperationLimitsCallback,
   getAllLands,
   harvest,

@@ -59,10 +59,12 @@ async function performLoad() {
         getResourcePath('proto', 'corepb.proto'),
         getResourcePath('proto', 'shoppb.proto'),
         getResourcePath('proto', 'friendpb.proto'),
+        getResourcePath('proto', 'closefriendpb.proto'),
         getResourcePath('proto', 'visitpb.proto'),
         getResourcePath('proto', 'notifypb.proto'),
         getResourcePath('proto', 'taskpb.proto'),
         getResourcePath('proto', 'itempb.proto'),
+        getResourcePath('proto', 'paypb.proto'),
         getResourcePath('proto', 'emailpb.proto'),
         getResourcePath('proto', 'mallpb.proto'),
         getResourcePath('proto', 'redpacketpb.proto'),
@@ -130,6 +132,7 @@ async function performLoad() {
     resolved.CheckCanOperateRequest = newRoot.lookupType('gamepb.plantpb.CheckCanOperateRequest');
     resolved.CheckCanOperateReply = newRoot.lookupType('gamepb.plantpb.CheckCanOperateReply');
     resolved.FertilizeRequest = newRoot.lookupType('gamepb.plantpb.FertilizeRequest');
+    resolved.FertilizeBatchReply = newRoot.lookupType('gamepb.plantpb.FertilizeBatchReply');
     resolved.FertilizeReply = newRoot.lookupType('gamepb.plantpb.FertilizeReply');
 
     // 背包/仓库
@@ -185,6 +188,8 @@ async function performLoad() {
     resolved.ClaimShareRewardReply = newRoot.lookupType('gamepb.sharepb.ClaimShareRewardReply');
     resolved.GetIllustratedListV2Request = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedListV2Request');
     resolved.GetIllustratedListV2Reply = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedListV2Reply');
+    resolved.IllustratedTypeRequest = newRoot.lookupType('gamepb.illustratedpb.IllustratedTypeRequest');
+    resolved.GetIllustratedLevelListV2Reply = newRoot.lookupType('gamepb.illustratedpb.GetIllustratedLevelListV2Reply');
     resolved.ClaimAllRewardsV2Request = newRoot.lookupType('gamepb.illustratedpb.ClaimAllRewardsV2Request');
     resolved.ClaimAllRewardsV2Reply = newRoot.lookupType('gamepb.illustratedpb.ClaimAllRewardsV2Reply');
     resolved.CoreItem = newRoot.lookupType('corepb.Item');
@@ -196,6 +201,10 @@ async function performLoad() {
     }
     resolved.ActivityGetGroupRequest = newRoot.lookupType('gamepb.activitypb.GetGroupRequest');
     resolved.ActivityGetGroupReply = newRoot.lookupType('gamepb.activitypb.GetGroupReply');
+    resolved.BlackPlumRequest = newRoot.lookupType('gamepb.activitypb.BlackPlumRequest');
+    resolved.BlackPlumGroupReply = newRoot.lookupType('gamepb.activitypb.BlackPlumGroupReply');
+    resolved.BlackPlumReply = newRoot.lookupType('gamepb.activitypb.BlackPlumReply');
+    resolved.BlackPlumShareRequest = newRoot.lookupType('gamepb.sharepb.BlackPlumShareRequest');
     resolved.ActivityOperateRequest = newRoot.lookupType('gamepb.activitypb.OperateRequest');
     resolved.ActivityOperateReply = newRoot.lookupType('gamepb.activitypb.OperateReply');
     // 萌宠成长日记（S3）操作协议，来自官方小程序 1.14.0.1 编码器（参考仓库只读对照移植）
@@ -221,6 +230,8 @@ async function performLoad() {
     resolved.ActivityStarRecordInfo = newRoot.lookupType('gamepb.activitypb.StarRecordInfo');
     resolved.ActivityStarRecordClaimResult = newRoot.lookupType('gamepb.activitypb.StarRecordClaimResult');
     // 好友
+    resolved.CheckIntimacyWeeklyLimitRequest = newRoot.lookupType('gamepb.closefriendpb.CheckIntimacyWeeklyLimitRequest');
+    resolved.CheckIntimacyWeeklyLimitReply = newRoot.lookupType('gamepb.closefriendpb.CheckIntimacyWeeklyLimitReply');
     resolved.GetAllFriendsRequest = newRoot.lookupType('gamepb.friendpb.GetAllRequest');
     resolved.GetAllFriendsReply = newRoot.lookupType('gamepb.friendpb.GetAllReply');
     resolved.GetApplicationsRequest = newRoot.lookupType('gamepb.friendpb.GetApplicationsRequest');
@@ -277,6 +288,9 @@ async function performLoad() {
     resolved.InteractRecordsRequest = newRoot.lookupType('gamepb.interactpb.InteractRecordsRequest');
     resolved.InteractRecordsReply = newRoot.lookupType('gamepb.interactpb.InteractRecordsReply');
     resolved.ItemNotify = newRoot.lookupType('gamepb.itempb.ItemNotify');
+    resolved.GetRechargeInfoRequest = newRoot.lookupType('gamepb.paypb.GetRechargeInfoRequest');
+    resolved.GetRechargeInfoReply = newRoot.lookupType('gamepb.paypb.GetRechargeInfoReply');
+    resolved.RechargeInfoNotify = newRoot.lookupType('gamepb.paypb.RechargeInfoNotify');
     resolved.GoodsUnlockNotify = newRoot.lookupType('gamepb.shoppb.GoodsUnlockNotify');
     resolved.TaskInfoNotify = newRoot.lookupType('gamepb.taskpb.TaskInfoNotify');
 

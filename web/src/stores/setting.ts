@@ -103,6 +103,9 @@ export interface KickoutReloginConfig {
 }
 
 export interface OfflineConfig {
+  goCqHttpBotQq: string
+  goCqHttpTarget: string
+  webhookTokenMode: string
   channel: string
   reloginUrlMode: string
   endpoint: string
@@ -119,7 +122,11 @@ export interface OfflineConfig {
   emailContent: string
 }
 
+export type ReminderScope = 'user' | 'account' | 'inherit'
+
 export interface OfflineConfigSavePayload extends OfflineConfig {
+  scope: ReminderScope
+  accountId: string
   confirmed?: boolean
   confirmText?: string
 }
@@ -154,6 +161,9 @@ export interface SettingsState {
   autoCodeRefresh: AutoCodeRefreshConfig
   ui: UIConfig
   offlineReminder: OfflineConfig
+  offlineAccountReminder: OfflineConfig | null
+  offlineAccountId: string
+  offlineLoadedFor: string | null
   stealDelaySeconds: number
   plantOrderRandom: boolean
   plantDelaySeconds: number
@@ -162,12 +172,16 @@ export interface SettingsState {
   fertilizerBuyNormalCount: number
   fertilizerBuyNormalThresholdHours: number
   fertilizerBuyCheckIntervalMinutes: number
+  friendBadTarget?: string
   goldenBugKeepCount: number
   goldenBugRoundLimit: number
 }
 
-function createDefaultOfflineReminder(): OfflineConfig {
+export function createDefaultOfflineReminder(): OfflineConfig {
   return {
+    goCqHttpBotQq: '',
+    goCqHttpTarget: '',
+    webhookTokenMode: 'body',
     channel: 'smtp',
     reloginUrlMode: 'none',
     endpoint: '',
@@ -227,6 +241,9 @@ export const useSettingStore = defineStore('setting', () => {
     autoCodeRefresh: createDefaultAutoCodeRefresh(),
     ui: {},
     offlineReminder: createDefaultOfflineReminder(),
+    offlineAccountReminder: null,
+    offlineAccountId: '',
+    offlineLoadedFor: null,
     stealDelaySeconds: 0,
     plantOrderRandom: false,
     plantDelaySeconds: 0,
@@ -267,6 +284,9 @@ export const useSettingStore = defineStore('setting', () => {
       autoCodeRefresh: createDefaultAutoCodeRefresh(),
       ui: {},
       offlineReminder: createDefaultOfflineReminder(),
+      offlineAccountReminder: null,
+      offlineAccountId: '',
+      offlineLoadedFor: null,
       stealDelaySeconds: 0,
       plantOrderRandom: false,
       plantDelaySeconds: 0,
@@ -281,7 +301,7 @@ export const useSettingStore = defineStore('setting', () => {
     loading.value = false
   }
 
-  async function fetchSettings(accountId: string) {
+  async function fetchSettings(accountId: string, requireComplete = false) {
     if (!accountId)
       return
     const requestedId = String(accountId)
@@ -293,8 +313,13 @@ export const useSettingStore = defineStore('setting', () => {
       })
       if (requestId !== fetchRequestId || !isCurrentAccount(requestedId))
         return
-      if (data && data.ok && data.data) {
+      if (data?.ok === true && data.data && typeof data.data === 'object' && !Array.isArray(data.data)) {
         const d = data.data
+        const strategy = d.plantingStrategy || d.strategy
+        if (requireComplete && (typeof strategy !== 'string' || !strategy
+          || !d.automation || typeof d.automation !== 'object' || Array.isArray(d.automation))) {
+          return false
+        }
         settings.value.plantingStrategy = d.plantingStrategy || d.strategy || 'max_exp'
         settings.value.preferredSeedId = d.preferredSeedId || d.preferredSeed || 0
         settings.value.prioritize2x2Crops = d.prioritize2x2Crops === true
@@ -324,6 +349,11 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.ui = d.ui || {}
         settings.value.autoAcceptFriendMinLevel = d.autoAcceptFriendMinLevel ?? 0
         settings.value.offlineReminder = normalizeOfflineReminder(d.offlineReminder)
+        settings.value.offlineAccountId = String(d.offlineAccountId || '')
+        settings.value.offlineAccountReminder = d.offlineAccountReminder && settings.value.offlineAccountId === requestedId
+          ? normalizeOfflineReminder(d.offlineAccountReminder)
+          : null
+        settings.value.offlineLoadedFor = requestedId
         settings.value.stealDelaySeconds = d.stealDelaySeconds ?? 0
         settings.value.plantOrderRandom = d.plantOrderRandom ?? false
         settings.value.plantDelaySeconds = d.plantDelaySeconds ?? 0
@@ -332,6 +362,7 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.fertilizerBuyNormalCount = d.fertilizerBuyNormalCount ?? 10
         settings.value.fertilizerBuyNormalThresholdHours = d.fertilizerBuyNormalThresholdHours ?? 10
         settings.value.fertilizerBuyCheckIntervalMinutes = d.fertilizerBuyCheckIntervalMinutes ?? 30
+        settings.value.friendBadTarget = d.friendBadTarget === undefined ? '' : String(d.friendBadTarget)
         settings.value.goldenBugKeepCount = d.goldenBugKeepCount ?? 0
         settings.value.goldenBugRoundLimit = d.goldenBugRoundLimit ?? 24
         settings.value.bagSeedLandRule = d.bagSeedLandRule ?? { enabled: false, landTypes: ['blue'], fillEmpty: false }
@@ -340,7 +371,9 @@ export const useSettingStore = defineStore('setting', () => {
         settings.value.bagSeedSkip = d.bagSeedSkip ?? []
         settings.value.shopWhenBagSeedsSkipped = d.shopWhenBagSeedsSkipped ?? true
         settings.value.bagSeedFallbackStrategy = d.bagSeedFallbackStrategy ?? 'level'
+        return true
       }
+      return false
     }
     finally {
       if (requestId === fetchRequestId)
@@ -410,6 +443,15 @@ export const useSettingStore = defineStore('setting', () => {
         const automationPayload = Object.fromEntries(
           Object.entries(automationSnapshot).filter(([key]) => !key.startsWith('milk_tea_')),
         )
+        if (settingsSnapshot.friendBadTarget !== undefined && automationPayload.friend_bad !== undefined) {
+          automationPayload.friend_bad_control = {
+            friend: automationPayload.friend === true,
+            friend_bad: automationPayload.friend_bad === true,
+            target: settingsSnapshot.friendBadTarget,
+          }
+          delete automationPayload.friend
+          delete automationPayload.friend_bad
+        }
         if (automationPayload.sell !== undefined && automationPayload.sell_fruit_scope !== undefined) {
           const { sell, sell_fruit_scope: scope } = automationPayload
           delete automationPayload.sell
@@ -435,19 +477,49 @@ export const useSettingStore = defineStore('setting', () => {
     }
   }
 
-  async function saveOfflineConfig(config: OfflineConfigSavePayload) {
-    loading.value = true
-    try {
-      const { data } = await api.post('/api/settings/offline-reminder', config)
-      if (data && data.ok) {
-        settings.value.offlineReminder = normalizeOfflineReminder(config)
-        return { ok: true }
-      }
-      return { ok: false, error: '保存失败' }
+  async function fetchOfflineDefaults() {
+    const requestId = ++fetchRequestId
+    const { data } = await api.get('/api/settings', { headers: { 'x-account-id': '' } })
+    const reminder = data?.data?.offlineReminder
+    if (requestId !== fetchRequestId || !isCurrentAccount('') || data?.ok !== true
+      || !reminder || typeof reminder !== 'object' || Array.isArray(reminder)) {
+      return false
     }
-    finally {
-      loading.value = false
+    settings.value.offlineReminder = normalizeOfflineReminder(reminder)
+    settings.value.offlineAccountId = ''
+    settings.value.offlineAccountReminder = null
+    settings.value.offlineLoadedFor = ''
+    return true
+  }
+
+  async function saveOfflineConfig(config: OfflineConfigSavePayload, test = false) {
+    const { accountId, scope } = config
+    const active = () => isCurrentAccount(accountId) && settings.value.offlineLoadedFor === accountId
+      && (scope === 'user' || (!!accountId && settings.value.offlineAccountId === accountId))
+    if (!active())
+      return { ok: false, error: '所选账号已变化，请重新选择提醒范围' }
+    const payload = scope === 'inherit' ? { accountId, scope } : { ...config }
+    const { data } = await api.post(`/api/settings/offline-reminder${test ? '/test' : ''}`, payload, {
+      headers: { 'x-account-id': accountId },
+      transformRequest: [(body: unknown, headers: Record<string, string>) => {
+        if (!active())
+          throw new Error('所选账号已变化，已取消发送')
+        headers['x-account-id'] = accountId
+        headers['Content-Type'] = 'application/json'
+        return JSON.stringify(body)
+      }],
+    })
+    if (!active())
+      return { ok: false, stale: true }
+    if (!data?.ok)
+      return { ok: false, error: data?.error || '请求失败' }
+    if (!test) {
+      if (scope === 'user')
+        settings.value.offlineReminder = normalizeOfflineReminder(data.data)
+      else
+        settings.value.offlineAccountReminder = scope === 'inherit' ? null : normalizeOfflineReminder(data.data)
     }
+    return { ok: true }
   }
 
   async function saveAutoCodeRefresh(accountId: string, config: AutoCodeRefreshConfig) {
@@ -498,6 +570,7 @@ export const useSettingStore = defineStore('setting', () => {
     fetchSettings,
     saveSettings,
     saveOfflineConfig,
+    fetchOfflineDefaults,
     saveAutoCodeRefresh,
     runAutoCodeRefresh,
   }

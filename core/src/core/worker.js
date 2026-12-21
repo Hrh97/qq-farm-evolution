@@ -53,6 +53,7 @@ const {
 const { getLevelExpProgress } = require('../config/gameConfig');
 const {
     getAutomation,
+    getFriendBadTarget,
     getPreferredSeed,
     getConfigSnapshot,
     applyConfigSnapshot,
@@ -129,6 +130,7 @@ const {
 const {
     isDailyRoutineDone,
     markDailyRoutineDone,
+    hasManualAdGift,
 } = require('../services/daily-routine-state');
 const {
     performDailyShare,
@@ -303,6 +305,7 @@ let farmTaskRunning = false;
 let nextFarmRunAt = 0;
 let lastStatusHash = '';
 let lastStatusSentAt = 0;
+let qingmeiReceiptAt = 0;
 let onSellGain = null;
 let onBulletinListChanged = null;
 let onFarmHarvested = null;
@@ -356,7 +359,7 @@ async function runDailyRoutineStep(key, runner, getState, force = false) {
     if (!force && key !== 'email_rewards' && isDailyRoutineDone(accountId, key)) return;
     await runner(force);
     const state = typeof getState === 'function' ? getState() : null;
-    if (state && state.doneToday) markDailyRoutineDone(accountId, key);
+    if (state && state.doneToday) markDailyRoutineDone(accountId, key, new Date(), state);
 }
 
 /** 获取当天日期键 */
@@ -525,6 +528,24 @@ function onRanchScheduleChanged() {
 function retireRanchInterval() { workerScheduler.clear('ranch_automation'); }
 // Old business capsules require a callback for this exact interval key.
 function retireSweetPotatoInterval() { workerScheduler.clear('sweet_potato_automation'); }
+function quietTravelDue(now, next) {
+    return require('../services/pet-travel-timing').quietDue(getFriendQuietHours(), now, getIdleProtectionUntil(now), next);
+}
+async function runQuietTravel() {
+    const travel = require('../services/shop-travel-actions');
+    const now = Date.now();
+    if (quietTravelDue(now, travel.nextQuietAt?.() ?? Infinity) > now) return;
+    const ws = getWs();
+    await travel.tickQuiet(() => {
+        const at = Date.now();
+        const auto = getAutomation();
+        return unifiedSchedulerRunning && isRunning && loginReady && !friendSyncPaused
+            && ws === getWs() && ws?.readyState === 1 && quietTravelDue(at, at) === at
+            && !farmTaskRunning && !stealTaskRunning && !isFarmSummaryReadActive()
+            && !ownHarvestStrikeRunning && !(auto.farm && auto.harvest && ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS, at));
+    });
+}
+
 async function onTimer_shop_travel() {
     const ws = getWs();
     const current = () => {
@@ -535,6 +556,9 @@ async function onTimer_shop_travel() {
             && !(auto.friend !== false && auto.friend_steal && stealIsImminent(1500));
     };
     await require('../services/shop-travel-actions').tick(current);
+    const plum = await require('../services/qingmei-activity').patrol(current);
+    if (plum?.snapshot?.lastResult?.at) qingmeiReceiptAt = plum.snapshot.lastResult.at;
+    await require('../services/solar-calendar').patrol(current);
 }
 
 function startRanchAutomationTimer() {
@@ -973,8 +997,10 @@ async function runOwnHarvestStrike() {
     ownHarvestStrikeRunning = true;
     const sessionBridge = globalThis.__farmSessionBridge;
     sessionBridge?.setOwnHarvestActive?.(true);
+    let saleReady = false;
     try {
         const outcome = await harvestOwnAtMaturity();
+        saleReady = outcome?.saleReady === true;
         if (outcome?.requestFarmPatrol && unifiedSchedulerRunning) {
             // Use ordinary scheduling for ranch stock reads, respecting quiet and friend deadlines.
             const patrolAt = Date.now() + 1000;
@@ -1012,6 +1038,13 @@ async function runOwnHarvestStrike() {
     } finally {
         sessionBridge?.setOwnHarvestActive?.(false);
         ownHarvestStrikeRunning = false;
+        // The ordinary farm patrol can be many minutes away. Only release
+        // the pending sale after replant confirmation and both guards end.
+        if (saleReady && loginReady && !friendSyncPaused && !harvestSellRunning
+            && getAutomation().sell && pauseRemainMsNow() <= 0 && !ownHarvestIsImminent(OWN_HARVEST_RESERVE_MS)
+            && !(autoConfig.friend !== false && autoConfig.friend_steal && (stealIsDue() || stealIsImminent(1500)))) {
+            await flushOwnPriorityDeferred({ saleOnly: true });
+        }
     }
 }
 
@@ -1264,7 +1297,9 @@ function pauseRemainMsNow() {
 }
 
 function nextActivityRewardsAt() {
-    return require('../services/shop-travel-actions').nextAt?.() ?? Infinity;
+    return Math.min(require('../services/shop-travel-actions').nextAt?.() ?? Infinity,
+        require('../services/qingmei-activity').nextAt?.() ?? Infinity,
+        require('../services/solar-calendar').nextAt?.() ?? Infinity);
 }
 
 async function runUnifiedTick(onPatrol) {
@@ -1363,7 +1398,10 @@ function scheduleUnifiedNextTick() {
     if (pauseRemain > 0) {
         markIdleQuietUntil(now + pauseRemain);
         pauseAceReports();
-        workerScheduler.setTimeoutTask('unified_next_tick', pauseRemain, onTimer_unified_next_tick);
+        const nextTrip = getFriendQuietHours().enabled === true
+            ? require('../services/shop-travel-actions').nextQuietAt?.() ?? Infinity : Infinity;
+        const travelDelay = Number.isFinite(nextTrip) ? Math.max(100, quietTravelDue(now, nextTrip) - now) : Infinity;
+        workerScheduler.setTimeoutTask('unified_next_tick', Math.min(pauseRemain, travelDelay), onTimer_unified_next_tick);
         return;
     }
     const nearest = Math.min(checks.farmAt, helpAt, checks.stealAt, activityAt, checks.dogAt);
@@ -1414,6 +1452,7 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
     } catch { /* Configuration application does not depend on its status log. */ }
     const accountId = process.env.FARM_ACCOUNT_ID || '';
 
+    const prevBadTarget = getFriendBadTarget(accountId);
     applyConfigSnapshot(config || {}, {
         persist: false,
         accountId
@@ -1443,6 +1482,7 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
         refreshFarmCheckLoop(3000);
         refreshFriendCheckLoop(12000);
         const auto = getAutomation();
+        if (require('../services/golden-fruit-sale').reviewStock(auto, prevAuto)) deferOwnHarvestSale();
         const stealEnabled = auto.friend !== false && !!auto.friend_steal;
         resetUnifiedSchedule({
             farm: !nextFarmRunAt || CONFIG.farmCheckIntervalMin !== farmCheckIntervalMin || CONFIG.farmCheckIntervalMax !== farmCheckIntervalMax,
@@ -1487,10 +1527,12 @@ function applyRuntimeConfig(config, syncStatusAfter = false) {
                 workerScheduler.setTimeoutTask('fertilizer_immediate_after_save', 1000, onTimer_fertilizer_immediate_after_save);
             }
 
-            // 好友捣乱从关变开 → 立即执行
-            const prevBad = !!(prevAuto && prevAuto.friend_bad);
-            const newBad = !!(newAuto && newAuto.friend_bad);
-            if (!prevBad && newBad) {
+            const prevBad = !!(prevAuto?.friend && prevAuto.friend_bad);
+            const newBad = !!(newAuto?.friend && newAuto.friend_bad);
+            const target = getFriendBadTarget(accountId);
+            if (!newBad || (prevBadTarget && !target)) {
+                workerScheduler.clear('friend_bad_immediate');
+            } else if (!prevBad || target !== prevBadTarget) {
                 workerScheduler.setTimeoutTask('friend_bad_immediate', 3000, onTimer_friend_bad_immediate);
             }
 
@@ -1659,7 +1701,14 @@ function onReconnectFailed(info) {
 }
 
 function onWalletNotify(event) {
-    if (event?.type?.includes('ItemNotify')) require('../services/bag-reader').invalidateWalletNotify(event);
+    if (event?.type === 'gamepb.paypb.RechargeInfoNotify') {
+        require('../services/bag-reader').recordDiamond(event);
+        return;
+    }
+    if (!event?.type?.includes('ItemNotify')) return;
+    const changes = require('../services/bag-reader').invalidateWalletNotify(event);
+    if (changes?.length && require('../services/qingmei-activity').onBagDelta(changes) === true
+        && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
 }
 
 function onOwnLandsPanelChanged(lands) {
@@ -1827,6 +1876,7 @@ async function handleApiCall(msg) {
     if (FRIEND_PANEL_ENTRY_METHODS.has(method) || BAG_PANEL_ENTRY_METHODS.has(method) || method === 'getOfficialAnnouncements'
         || method === 'getEmailSnapshot' || method === 'getGameUpdateEvidence'
         || ['getFriendItems', 'setFriendItemPolicy', 'useFriendItem', 'getRareSeedShop', 'setRareSeedPolicy', 'getPetTravel', 'getPetDiaries', 'getTravelFriends', 'getTravelCards', 'setPetTravelPolicy', 'runPetTravelAction'].includes(method)
+        || ['getQingmeiActivity', 'getQingmeiProgress', 'setQingmeiPolicy', 'claimQingmeiDailySeed', 'startQingmeiBrew', 'continueQingmeiBrew', 'settleQingmeiBrew'].includes(method)
         || ['getRanchState', 'getRanchFriends', 'getRanchFriend', 'getRanchCleanOperation', 'getRanchOperation', 'reportRanchFriendPanel', 'prepareRanchAction', 'operateRanch', 'acknowledgeRanch'].includes(method)) {
         const ws = getWs();
         if (!isRunning || !loginReady || !ws || ws.readyState !== 1) {
@@ -1897,7 +1947,7 @@ async function handleApiCall(msg) {
                 break;
             }
             case 'getLands':
-                result = await require('../services/farm-land-analyzer').getLandsDetailForPanel();
+                result = await require('../services/farm-land-analyzer').getLandsDetailForPanel({ cachedOnly: args[0] === true });
                 break;
             case 'getFriends':
                 result = await getFriendsList(args[0] === true);
@@ -2104,6 +2154,8 @@ async function handleApiCall(msg) {
             case 'getMallCatalog': {
                 // 面板商城目录：60s 缓存 + 在途合并 + 失败冷却（写成功后失效）。
                 const { getMallCatalogForPanel } = require('../services/mall');
+                const bag = require('../services/bag-reader');
+                void bag.refreshDiamond();
                 result = await getMallCatalogForPanel();
                 break;
             }
@@ -2138,6 +2190,43 @@ async function handleApiCall(msg) {
             case 'getActivityDiscoveryList': {
                 const { getActivityDiscoveryList } = require('../services/activity');
                 result = await getActivityDiscoveryList();
+                break;
+            }
+            // 琼酿换万金（黑布林）活动 2026-12-18 新一期：独立服务，不走已退役的 activity.js 写入口。
+            case 'setQingmeiPolicy':
+                result = require('../services/qingmei-activity').setQingmeiPolicy(args[0]);
+                if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                break;
+            case 'getQingmeiProgress':
+                result = require('../services/qingmei-activity').getQingmeiProgress();
+                break;
+            case 'getQingmeiActivity': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.getQingmeiActivity({ forPanel: true });
+                break;
+            }
+            case 'claimQingmeiDailySeed': {
+                const qingmei = require('../services/qingmei-activity');
+                try {
+                    result = await qingmei.claimQingmeiDailySeed(args[0]);
+                } finally {
+                    if (unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
+                }
+                break;
+            }
+            case 'startQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.startQingmeiBrew(args[0]);
+                break;
+            }
+            case 'continueQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.continueQingmeiBrew(args[0]);
+                break;
+            }
+            case 'settleQingmeiBrew': {
+                const qingmei = require('../services/qingmei-activity');
+                result = await qingmei.settleQingmeiBrew(args[0]);
                 break;
             }
             case 'getOfficialAnnouncements': {
@@ -2201,8 +2290,11 @@ async function handleApiCall(msg) {
                     && (!connection || connection !== service.calendarConnection(getWs()))) {
                     throw new Error('账号连接已变化，请重新读取节令状态');
                 }
-                const deps = { isReady: () => loginReady && getWs()?.readyState === 1, getConnection: () => getWs() };
+                const deps = { managed: connection != null,
+                    isReady: () => isRunning && loginReady && getWs()?.readyState === 1, getConnection: () => getWs() };
                 result = method === 'getSolarCalendar' ? await service.getSolarCalendar(deps) : await service.operateSolarCalendar(args[0], args[1] || {}, deps);
+                if (method === 'operateSolarCalendar' && args[0] === 'policy' && result?.ok && unifiedSchedulerRunning)
+                    scheduleUnifiedNextTick();
                 break;
             }
             // S3 萌宠 / 秋祈良愿 / 快乐不独享（getBearActivity/getWishActivity/
@@ -2238,6 +2330,15 @@ async function handleApiCall(msg) {
                     break;
                 }
                 const fertilizerId = fertilizerType === 'normal' ? NORMAL_FERTILIZER_ID : ORGANIC_FERTILIZER_ID;
+                if (Array.isArray(args[0])) {
+                    try {
+                        result = await require('../services/farm-batch').manualFertilize(args[0], fertilizerId);
+                    } finally {
+                        require('../services/farm-land-analyzer').invalidatePanelLandsCache();
+                        require('../services/warehouse').invalidatePanelBagCache();
+                    }
+                    break;
+                }
                 const fertilizerName = fertilizerType === 'normal' ? '普通肥料' : '有机肥料';
                 const landId = Number(args[0]) || 0;
                 if (!landId) {
@@ -2392,6 +2493,8 @@ async function getDailyGiftOverview() {
                 label: '商城免费礼包',
                 enabled: true,
                 doneToday: !!freeGiftState.doneToday,
+                adRequired: !!freeGiftState.adRequired || (!freeGiftState.lastCheckAt && hasManualAdGift(accountId)),
+                adManualOnly: !!freeGiftState.adManualOnly,
                 lastAt: Number(freeGiftState.lastClaimAt || 0)
             },
             {
@@ -2447,15 +2550,23 @@ function syncStatus() {
     const limits = require('../services/friend').getOperationLimits();
     const stats = require('../services/stats').getStats(statusData, userState, connected, limits);
     // Synchronizing a previously missing balance is not a daily earning.
-    if (connected) {
+    if (connected && stats.status) {
         const bag = require('../services/bag-reader');
         const beans = bag.observedGoldBean();
-        const diamonds = bag.observedDiamond();
+        const { amount: diamonds, source, matched, implicit } = bag.diamondDisplay();
         if (diamonds && Number.isSafeInteger(Number(diamonds))) stats.status.diamond = Number(diamonds);
+        else if (!stats.status.diamond) stats.status.diamond = null;
+        stats.status.diamondSource = source || (stats.status.diamond != null ? 'session' : 'unavailable');
+        stats.status.diamondMatched = matched;
+        stats.status.diamondImplicit = implicit;
         if (beans && Number.isSafeInteger(Number(beans))) stats.status.goldBean = Number(beans);
     }
 
     const now = Date.now();
+    // A worker can be restored before stats are initialized. Never send
+    // during checkpoint preparation. The reader coalesces live-session checks.
+    if (connected && loginReady && stats.status && userState.gid)
+        void require('../services/bag-reader').refreshDiamond({ background: true });
     const checks = sharedCheckTimes(now, ranchScheduler);
     const slowdownNow = getBreakerState(now);
     stats.slowdown = slowdownNow.active
@@ -2496,6 +2607,11 @@ function syncStatus() {
     stats.preferredSeed = getPreferredSeed();
     stats.levelProgress = levelProgress;
     stats.configRevision = appliedConfigRevision;
+    if (qingmeiReceiptAt) stats.qingmeiReceiptAt = qingmeiReceiptAt;
+    const plumHarvestAt = require('../services/qingmei-activity').getHarvestAt?.();
+    if (plumHarvestAt) stats.qingmeiHarvestAt = plumHarvestAt;
+    const harvestUpdatedAt = require('../services/farm-land-analyzer').getPanelHarvestAt?.();
+    if (harvestUpdatedAt) stats.harvestUpdatedAt = harvestUpdatedAt;
 
     const hash = JSON.stringify(stats);
     const now2 = Date.now();
@@ -2525,9 +2641,11 @@ function bindWorkerReadyEvents() {
     // 收获后自动出售
     if (onFarmHarvested) networkEvents.off('farmHarvested', onFarmHarvested);
     onFarmHarvested = async (event = {}) => {
+        if (require('../services/qingmei-activity').onHarvested?.(event) === true
+            && unifiedSchedulerRunning && !unifiedTickActive) scheduleUnifiedNextTick();
         if (event.quietPriority || pauseRemainMsNow() > 0) { deferOwnHarvestSale(); return; }
-        if (harvestSellRunning) return;
         if (!getAutomation().sell) return;
+        if (harvestSellRunning) { deferOwnHarvestSale(); return; }
         harvestSellRunning = true;
         try {
             await sellAllFruits();
@@ -2576,6 +2694,7 @@ async function onLoginReady() {
     try {
         const bag = await getBag();
         const items = getBagItems(bag);
+        if (require('../services/golden-fruit-sale').reviewStock(getAutomation(), null, items)) deferOwnHarvestSale();
         let couponCount = 0;
         for (const item of items || []) {
             if (toNum(item && item.id) === 1002) {
@@ -2740,8 +2859,10 @@ async function onTimer_unified_next_tick() {
     unifiedTickActive = true;
     try {
         await runUnifiedTick(ranchScheduler.offer);
-        if (unifiedSchedulerRunning && loginReady && !friendSyncPaused && nextActivityRewardsAt() <= Date.now())
-            await onTimer_shop_travel();
+        if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused) return;
+        if (pauseRemainMsNow() > 0) {
+            if (getFriendQuietHours().enabled === true) await runQuietTravel();
+        } else if (nextActivityRewardsAt() <= Date.now()) await onTimer_shop_travel();
     } finally {
         unifiedTickActive = false;
         scheduleUnifiedNextTick();

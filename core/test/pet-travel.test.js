@@ -42,9 +42,10 @@ function setup(t) {
       throw Object.assign(new Error('not released'), { isServerBusinessError: true, serverErrorCode: 1000026 });
     if (method === 'GetTravelInfo') {
       if (f.readError) throw new Error('delayed');
+      f.beforeTravelRead?.();
       return { data: structuredClone(f.data) };
     }
-    if (method === 'GetDogInfo') return { current: f.guard, dogs: [{ id: 90001 }] };
+    if (method === 'GetDogInfo') return f.guardInfo?.() || { current: f.guard, dogs: [{ id: 90001 }] };
     if (method === 'GetDiaries' && f.diaryError) throw f.diaryError;
     if (method === 'GetDiaries') return { entries: [{ title: '沿江散步', place: '成都', companion_uid: '12345678',
       companion: '同游', rewards: [{ id: 1103, count: '21' }] }] };
@@ -55,13 +56,22 @@ function setup(t) {
     f.writes.push([method, input]);
     if (f.rejected) throw f.rejected;
     if (f.response) return f.response(method, input);
+    if (method === 'WithdrawDog') {
+      const dog = f.guard;
+      f.guard = 0;
+      return { dog };
+    }
+    if (method === 'DeployDog') {
+      f.guard = input.dog;
+      return { dog: f.guard };
+    }
     if (method === 'PlaceItem') {
       f.data.trip.roster.push({ dog: input.dog, state: 2 });
       f.data.luggage = input;
       f.data.serial = 3;
       f.data.trip.start = f.now;
       f.data.trip.end = f.now + 14000;
-      f.data.inventory[0].count -= input.food.count;
+      f.data.inventory.find(row => row.id === input.food.id).count -= input.food.count;
       if (f.timeout) throw new Error('timeout');
     }
     if (method === 'ClaimInitialItem') {
@@ -464,7 +474,142 @@ test('missing or malformed luggage and duplicated live offers cannot trigger a g
   assert.equal(f.writes.length, 0);
 });
 
-test('a missing refill, launch or settlement does not disable smart travel forever, and the review turn never resends', async t => {
+test('a separate same-food product cannot shadow the audited gold offer or change its manual order', async t => {
+  const f = setup(t);
+  f.data.supplies.unshift({ ...f.data.supplies[0], goods: '30002', unlocked: false, price: '1' });
+  f.data.supplies[1] = { food: '8010011', goods: '30001', unlocked: true, amount: '1', price: '10000',
+    discountStarts: '-62135596800', discountEnds: '-62135596800', discount: '0' };
+  const readFood = async () => (await f.api.panel()).travel.foods.find(row => row.id === 8010011);
+  assert.deepEqual((await readFood()).order, { goods: 30001, price: 10000, remaining: 99 });
+  assert.equal((await readFood()).goldSupply, true);
+  const { travel } = await f.api.panel();
+  f.data.supplies[1].price = '9000';
+  const buy = { action: 'buy', foodId: 8010011, count: 1, cost: 10000 };
+  await assert.rejects(f.api.action({ ...buy, stamp: travel.stamp }), /变化/);
+  assert.deepEqual(f.writes, []);
+  f.response = () => {
+    f.data.inventory[0].count++;
+    return { received: [{ id: 8010011, count: 1 }], paid: [{ id: 1001, count: 9000 }] };
+  };
+  await f.act({ ...buy, cost: 9000 });
+  assert.deepEqual(f.writes, [['BuyGoods', { goods: 30001, quantity: 1 }]]);
+  f.data.supplies[1].food = 8010021;
+  assert.equal((await readFood()).order, null);
+});
+
+test('invalid discount metadata cannot silently turn into a usable original-price quote', t => {
+  const f = setup(t);
+  const original = f.data.supplies[0];
+  const quote = fields => {
+    f.data.supplies = [{ ...original, ...fields }];
+    return snapshot(f.data, f.now, f.guard).foods[0].order;
+  };
+  for (const fields of [
+    { discountStarts: '-62135596800' },
+    { discountStarts: '-62135596800', discountEnds: '-62135596800000' },
+    { discountStarts: '-1', discountEnds: f.now + 600, discount: 50 },
+    { discountStarts: 'bad', discountEnds: f.now + 600, discount: 50 },
+    { discountStarts: f.now, discountEnds: (f.now + 600) * 1000, discount: 50 },
+    { discountStarts: f.now + 600, discountEnds: f.now + 300, discount: 50 },
+    { discountStarts: f.now + 20, discountEnds: f.now + 600, discount: 50 },
+    { discountEnds: f.now - 1, discount: 50 },
+    { discountEnds: f.now + 600, discount: 'not-a-price' },
+    { ends: 'bad' }, { ends: null }, { bought: false }, { limit: '' }, { amount: true }, { price: ' 5000' },
+  ]) assert.equal(quote(fields), null, JSON.stringify(fields));
+  assert.equal(quote({ discountStarts: -62135596800000, discountEnds: '-62135596800000' }).price, 10000);
+  assert.equal(quote({ discountEnds: f.now + 300, discount: '5000' }).price, 5000);
+  assert.equal(quote({ discountStarts: (f.now + 300) * 1000, discountEnds: (f.now + 600) * 1000, discount: 50 }).price, 10000);
+  assert.equal(quote({ discountStarts: (f.now - 300) * 1000, discountEnds: (f.now + 600) * 1000, discount: 50 }).price, 50);
+});
+
+test('smart tick selects ordered high-tier stock, skipping locked, depleted and expired preferences', async t => {
+  const f = setup(t);
+  activityActions(t);
+  f.data.inventory.push({ id: 8010034, count: 2 }, { id: 8010024, count: 1, expire_time: f.now - 1 },
+    { id: 8010014, count: 2, is_locked: true });
+  f.data.supplies.push({ food: 8010024, goods: 30006, unlocked: true }, { food: 8010044, goods: 30014, unlocked: false });
+  f.data.inventory.push({ id: 8010044, count: 2 });
+  f.GetMap = { cities: [{ city: 4010302, visits: 99 }] };
+  f.GetCardBook = { cards: [{ id: 140103011 }, { id: 140103012 }, { id: 1700010 }, { id: 1700011 }, { id: 1700012 }] };
+  const priority = [8010014, 8010024, 8010044, 8010054, 8010034, 8010011];
+  await f.configure({ smart: true, dailyGold: 0, foodPriority: priority, buyFoodIds: [] });
+  assert.equal((await f.make().tick(() => true)).travel.stage, 'traveling');
+  assert.equal(f.writes[0][0], 'PlaceItem');
+  assert.equal(f.writes[0][1].food.id, 8010034);
+});
+
+test('smart tick uses only allowed gold offers after all usable stock runs out', async t => {
+  const f = setup(t);
+  activityActions(t);
+  f.data.inventory = [];
+  f.data.supplies.push({ food: 8010021, goods: 30005, price: 10000, unlocked: true });
+  const { policy, revision } = await f.api.panel();
+  await f.api.configure({ policy: { ...policy, smart: true, buyFoodIds: [] }, revision, acceptGold: true });
+  const tick = () => f.make().tick(() => true);
+  await tick();
+  assert.deepEqual(f.writes, []);
+  await assert.rejects(f.configure({ buyFoodIds: [8010021] }), /补购/);
+  const restricted = await f.api.panel();
+  await f.api.configure({ revision: restricted.revision, policy: { ...restricted.policy, buyFoodIds: [8010021] }, acceptGold: true });
+  f.gold = 9999;
+  await tick();
+  f.gold = 10000;
+  f.data.supplies[1].ends = f.now + 20;
+  await tick();
+  assert.deepEqual(f.writes, []);
+  delete f.data.supplies[1].ends;
+  let reads = 0;
+  f.beforeTravelRead = () => {
+    if (++reads === 2) f.data.supplies[1].ends = f.now + 20;
+  };
+  const changed = await tick();
+  assert.equal(changed.changed, true);
+  assert.deepEqual(f.writes, []);
+  delete f.beforeTravelRead;
+  delete f.data.supplies[1].ends;
+  f.response = () => { throw new Error('receipt unavailable'); };
+  assert.equal((await tick()).spent, 10000);
+  await tick();
+  assert.deepEqual(f.writes, [['BuyGoods', { goods: 30005, quantity: 1 }]]);
+});
+
+test('unavailable priorities fall back to map selection and never override non-smart departure', async t => {
+  const f = setup(t);
+  f.data.inventory.push({ id: 8010034, count: 1 });
+  f.GetMap = { cities: [{ city: 4010101, visits: 99 }] };
+  await f.configure({ smart: true, dailyGold: 0, foodPriority: [8010054], buyFoodIds: [] });
+  assert.equal((await f.api.panel()).travel.plan.foodId, 8010034);
+  await f.configure({ smart: false, autoDepart: true, foodPriority: [8010034], foodId: 8010011 });
+  await f.api.tick(() => true);
+  assert.equal(f.writes[0][0], 'PlaceItem');
+  assert.equal(f.writes[0][1].food.id, 8010011);
+});
+
+test('food settings validate IDs, keep omitted legacy fields and isolate revisions by account', async t => {
+  const f = setup(t);
+  const first = await f.api.panel();
+  for (const change of [
+    { foodPriority: [42] }, { foodPriority: [8010011, 8010011] }, { foodPriority: ['8010011'] }, { foodPriority: null },
+    { buyFoodIds: [8010014] }, { buyFoodIds: [8010011, 8010011] }, { buyFoodIds: [8010011.5] }, { buyFoodIds: null },
+  ]) await assert.rejects(f.configure(change), /检查/);
+  await assert.rejects(f.configure({ dailyGold: 61000 }), /上限/);
+  const stored = await f.configure({ foodPriority: [8010014, 8010011], buyFoodIds: [] });
+  await assert.rejects(f.api.configure({ ...first }), /变化/);
+  const { foodPriority, buyFoodIds, ...legacy } = stored.policy;
+  const saved = await f.make().configure({ revision: stored.revision, policy: legacy });
+  assert.deepEqual(saved.policy.foodPriority, foodPriority);
+  assert.deepEqual(saved.policy.buyFoodIds, buyFoodIds);
+  assert.equal(await f.make().tick(() => true), null);
+  f.owner = 'b';
+  const second = await f.make().panel();
+  assert.equal(second.policy.buyFoodIds, undefined);
+  assert.equal(second.policy.foodPriority, undefined);
+  await assert.rejects(f.api.configure({ ...saved }), /变化/);
+  f.owner = 'a';
+  assert.deepEqual((await f.make().panel()).policy.buyFoodIds, []);
+});
+
+test('an unknown refill waits for stock while launch and settlement retain their review cycle', async t => {
   for (const [method, delay] of [['BuyGoods', 86400], ['PlaceItem', 21600], ['ClaimSettle', 1800]]) {
     const f = setup(t);
     const start = f.now;
@@ -479,6 +624,18 @@ test('a missing refill, launch or settlement does not disable smart travel forev
     }
     f.now += 5;
     await f.make().tick(() => true);
+    if (method === 'BuyGoods') {
+      assert.deepEqual(f.writes.map(row => row[0]), [method]);
+      f.now += 2 * delay;
+      const waiting = await f.make().tick(() => true);
+      assert.equal(waiting.travel.canBuy, false);
+      assert.deepEqual(f.writes.map(row => row[0]), [method]);
+      f.data.inventory[0].count = 1;
+      f.response = null;
+      await f.make().tick(() => true);
+      assert.deepEqual(f.writes.map(row => row[0]), [method, 'PlaceItem']);
+      continue;
+    }
     assert.deepEqual(f.writes.map(row => row[0]), [method, method], method);
   }
 });
@@ -561,4 +718,463 @@ test('a missing free starter receipt never causes a paid fallback and can recove
   assert.equal(current.travel.canInitial, false);
   assert.deepEqual(f.writes.map(row => row[0]), ['ClaimInitialItem', 'ClaimInitialItem']);
   assert.equal(current.spent, 0);
+});
+
+function rotation(t) {
+  const f = setup(t);
+  f.seconds = 1800;
+  f.guardInfo = () => ({ current: f.guard, capacity: 7200, protection: f.seconds,
+    dogs: f.data.trip.owned.map(row => ({ id: row.dog, owned: row.dog === f.unowned ? 0 : 1 })) });
+  return f;
+}
+test('换岗后先核对保护与新守卫，再让原守卫出发，一轮只换一次', async t => {
+  const f = rotation(t);
+  await f.configure({ autoDepart: true, rotateGuard: true, dogPriority: [90001] });
+  const first = await f.api.tick(() => true);
+  assert.equal(first.travel.guard.current, 90002);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90002 }]]);
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90002], ['PlaceItem', 90001]]);
+  assert.equal(f.guard, 90002);
+});
+test('出游、未拥有、原守卫和状态不全的宠物均不能手动换岗', async t => {
+  const f = rotation(t);
+  f.data.trip.roster[0].state = 2;
+  for (const dogId of [90001, 90003]) await assert.rejects(f.act({ action: 'guard', dogId }));
+  f.unowned = 90002;
+  await assert.rejects(f.act({ action: 'guard', dogId: 90002 }));
+  f.guardInfo = undefined;
+  await assert.rejects(f.act({ action: 'guard', dogId: 90002 }));
+  assert.deepEqual(f.writes, []);
+});
+test('换岗回执丢失跨重启只读对账，不会重复操作或在未确认时出发', async t => {
+  const f = rotation(t);
+  await f.configure({ rotateGuard: true, autoDepart: true, dogPriority: [90001] });
+  f.response = () => { throw new Error('lost'); };
+  const result = await f.api.tick(() => true);
+  assert.equal(result.travel.canStart, false);
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  f.guard = 90002;
+  f.response = null;
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  await f.api.tick(() => true);
+  assert.equal(f.writes.at(-1)[0], 'PlaceItem');
+});
+test('保护异常缩短时取消轮换，实际守卫以回读为准，不撤岗', async t => {
+  const f = rotation(t);
+  await f.configure({ rotateGuard: true });
+  f.response = () => { f.guard = 90002; f.seconds = 0; return { dog: 90002 }; };
+  const result = await f.act({ action: 'guard', dogId: 90002 });
+  assert.equal(result.policy.rotateGuard, false);
+  assert.match(result.message, /保护时长/);
+  assert.equal(result.travel.guard.current, 90002);
+  assert.equal(f.writes.length, 1);
+});
+test('保护回执按正确协议编解码，部署仅发送目标宠物编号', async () => {
+  const { rpc, type } = require('../src/services/shop-travel-rpc');
+  const response = await rpc('DeployDog', { dog: 90002 }, async (service, method, bytes) => {
+    assert.equal(service, 'gamepb.dogpb.DogService');
+    assert.equal(method, 'DeployDog');
+    assert.deepEqual([...bytes], [8, 146, 191, 5]);
+    return { body: type('GuardAssignment').encode({ dog: 90002 }).finish() };
+  });
+  assert.equal(response.dog, '90002');
+});
+
+test('宠物名单重排不影响确认，金币订单只接受本账号未变的库存和报价', async t => {
+  const f = setup(t);
+  const old = (await f.api.panel()).travel;
+  f.data.trip.owned.reverse();
+  const current = (await f.api.panel()).travel;
+  assert.equal(old.stamp, current.stamp);
+  const buy = { action: 'buy', foodId: 8010011, count: 1, cost: 10000, stamp: current.supplyStamp };
+  f.guard = 90002;
+  assert.notEqual((await f.api.panel()).travel.stamp, current.stamp);
+  assert.equal((await f.api.action(buy)).travel.foods[0].count, 4);
+  await assert.rejects(f.api.action(buy), /变化/);
+  const next = { ...buy, stamp: (await f.api.panel()).travel.supplyStamp };
+  f.data.supplies[0].price = 8000;
+  await assert.rejects(f.api.action(next), /变化/);
+  assert.equal(f.writes.length, 1);
+});
+
+test('solo arrival without cities settles once with a packed event, including on restart', async t => {
+  const f = setup(t);
+  const codec = type('TravelReply');
+  const bytes = codec.encode(codec.fromObject({ data: { ...f.data, trip: { ...f.data.trip, roster: [] },
+    serial: '9007199254740993', settlement: { diaries: [3] } } })).finish();
+  const { data } = await rpc('GetTravelInfo', {}, async () => ({ body: bytes }));
+  assert.deepEqual(data.settlement.diaries, [3]);
+  f.data = data;
+  await f.configure({ autoClaim: true });
+  const initial = (await f.api.panel()).travel;
+  assert.equal(initial.canSettle, true);
+  assert.equal(initial.canStart, false);
+  assert.equal(initial.stops.length, 0);
+  assert.doesNotMatch(JSON.stringify(initial), /9007199254740993|"diaries"/);
+  f.response = () => ({ claimed: { rewards: [{ items: [{ item: { id: 1103, count: 4 } }] }] } });
+  assert.equal((await f.api.tick(() => true)).travel.recent.rewards[0].count, '4');
+  f.now += 120;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(([method]) => method), ['ClaimSettle']);
+});
+
+test('travel events cannot override a completed trip, an active dog or an incomplete departure clock', t => {
+  const { data, now } = setup(t);
+  data.trip.roster = [];
+  for (const source of [{ pending: { events: [3] } }, { settlement: { diaries: [3] } }]) {
+    const sample = { ...data, ...source, serial: '8' };
+    const read = (fields = {}, trip = {}) => snapshot({ ...sample, ...fields, trip: { ...sample.trip, ...trip } }, now, 0);
+    assert.equal(read().stage, 'settle');
+    for (const serial of [undefined, null, 0, '0', '-1', '8x'])
+      assert.notEqual(read({ serial }).stage, 'settle');
+    assert.equal(read({ settlement: { ...source.settlement, marker: [101] } }).stage, 'home');
+    for (const end of [0, now - 10, now + 1])
+      assert.equal(read({}, { roster: [{ dog: 90002, state: 2 }], end }).stage, 'traveling');
+    for (const end of [now - 1, now - 2])
+      assert.equal(read({}, { start: now - 1, end }).stage, 'traveling');
+    assert.equal(read({}, { roster: [{ dog: 90002, state: 1 }] }).stage, 'preparing');
+    assert.equal(read({}, { start: now - 20, end: now - 2 }).stage, 'settle');
+  }
+  for (const diaries of [[], [1], [3, 4], [12, 34]])
+    assert.notEqual(snapshot({ ...data, serial: 4, settlement: { diaries } }, now, 0).stage, 'settle');
+});
+
+test('a current pending reward bundle wins over old atlas flags and missing clocks, with no duplicate settlement after restart', async t => {
+  const f = setup(t);
+  const data = f.data;
+  data.settlement = { marker: [101], diaries: [3], stops: [{ city: 4010102 }] };
+  data.pending = { cities: [4010101], rewards: [{ items: [1103, 70110000, 8010011, 1005].map(id => ({ item: { id, count: 1 } })) }] };
+  for (const serial of [0, undefined, 5]) {
+    const s = snapshot({ ...data, serial }, f.now, 0);
+    assert.equal(s.stage, 'settle');
+    assert.equal(s.stops.length, 1);
+    assert.equal(s.stops[0].id, 4010101);
+    assert.equal(s.pendingRewards.length, 4);
+    assert.equal(s.hasSettlement, true);
+  }
+  assert.equal(snapshot({ ...data, pending: { rewards: [{ items: [] }] } }, f.now, 0).hasSettlement, false);
+  assert.equal(snapshot({ ...data, pending: { cities: [4010101], rewards: [{ items: [{ item: { id: 1, count: 0 } }] }] } }, f.now, 0).stage, 'home');
+  assert.equal(snapshot({ ...data, trip: { ...data.trip, roster: [{ dog: 90003, state: 2 }] } }, f.now, 0).stage, 'traveling');
+  await f.configure({ autoClaim: true, autoDepart: true });
+  f.response = () => ({ claimed: data.pending });
+  const result = await f.api.tick(() => true);
+  assert.equal(result.travel.recent.rewards.length, 4);
+  assert.equal(result.travel.canStart, false);
+  f.now += 90;
+  await f.make().tick(() => true);
+  assert.deepEqual(f.writes.map(([method]) => method), ['ClaimSettle']);
+});
+
+test('休息中的宠物可直接看家，不会顺便出游、撤岗、喂食或消耗卡片', async t => {
+  for (const state of [0, 3, 4]) {
+    const f = rotation(t);
+    f.data.trip.roster[0].state = state;
+    f.data.trip.owned[2].until = f.now + 600;
+    const before = (await f.api.panel()).travel;
+    assert.equal(before.dogs[2].state, 'rest');
+    assert(before.guard.available.includes(90003));
+    await assert.rejects(f.act({ ...f.depart, dogId: 90003 }));
+    const result = await f.act({ action: 'guard', dogId: 90003 });
+    assert.equal(result.travel.guard.current, 90003);
+    assert.equal(result.travel.guard.seconds, 1800);
+    assert.equal(result.travel.dogs[2].canLeave, false);
+    assert.deepEqual(f.writes, [['DeployDog', { dog: 90003 }]]);
+  }
+});
+
+test('独立看家优先级支持比熊首选，已在岗不重复派遣，即使出游首选也不轮换走', async t => {
+  const f = rotation(t);
+  f.data.trip.owned.push({ dog: 90031 });
+  const priority = [90031, 90003];
+  const p = await f.configure({ rotateGuard: true, guardPriority: priority, dogPriority: [90031, 90002] });
+  priority.reverse();
+  assert.deepEqual(p.policy.guardPriority, [90031, 90003]);
+  assert.equal((await f.api.panel()).travel.plan.dogId, 90031);
+  const after = await f.api.tick(() => true);
+  assert.equal(after.travel.guard.current, 90031);
+  assert.equal(after.travel.dogs.find(x => x.id === 90031).name, '比熊犬');
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90031 }]]);
+  await f.configure({ autoDepart: true });
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90031], ['PlaceItem', 90002]]);
+  assert.equal(f.guard, 90031);
+});
+
+test('首选在途中就由休息中的次选看家，首选回来后接班，保护时长不变', async t => {
+  const f = rotation(t);
+  f.data.trip.owned.push({ dog: 90031 });
+  f.data.trip.roster.push({ dog: 90031, state: 2 });
+  await f.configure({ rotateGuard: true, guardPriority: [90031, 90003] });
+  await f.api.tick(() => true);
+  assert.equal(f.guard, 90003);
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  f.data.trip.roster[1].state = 4;
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.equal(f.guard, 90031);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90003], ['DeployDog', 90031]]);
+  assert.equal((await f.api.panel()).travel.guard.seconds, 1800);
+});
+
+test('显式看家顺序全部不可用保留原守卫，停用、无保护记录及冷却期不切换', async t => {
+  const f = rotation(t);
+  const original = f.guardInfo;
+  await f.configure({ rotateGuard: true, guardPriority: [99000], dogPriority: [90001] });
+  await f.api.tick(() => true);
+  await f.configure({ rotateGuard: false, guardPriority: [90003] });
+  await f.api.tick(() => true);
+  f.guardInfo = undefined;
+  await f.configure({ rotateGuard: true });
+  await f.api.tick(() => true);
+  f.guardInfo = original;
+  f.unowned = 90003;
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 0);
+  f.unowned = 0;
+  f.rejected = Object.assign(new Error('business'), { isServerBusinessError: true, serverErrorCode: 1200033 });
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.guard, 90001);
+});
+
+test('未知、重复、准备出发或不在保护名单中的宠物不因有休息时间而获得资格', async t => {
+  for (const state of [1, 2, 9, 'broken', 'repeat', 'duplicate']) {
+    const f = rotation(t);
+    f.data.trip.owned[2].until = f.now + 600;
+    if (state === 'duplicate') f.data.trip.owned.push({ dog: 90003 });
+    else if (state === 'repeat') f.data.trip.roster.push({ dog: 90003, state: 2 });
+    else f.data.trip.roster[0].state = state;
+    const p = await f.api.panel();
+    if (state === 'duplicate') {
+      assert.equal(p.travel, undefined);
+      assert.match(p.notice, /无法读取行程/);
+      await assert.rejects(f.api.action({ stamp: 'stale', action: 'guard', dogId: 90003 }), /无法核对/);
+      assert.equal(f.writes.length, 0);
+      continue;
+    }
+    assert.ok(p.travel, String(state));
+    assert.equal(p.travel.guard.available.includes(90003), false, String(state));
+    await assert.rejects(f.act({ action: 'guard', dogId: 90003 }));
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test('首选看家必须二次确认当前名单，同游静默期间不切换，非法顺序不保存', async t => {
+  const f = rotation(t);
+  for (const guardPriority of [[90002, 90002], [0], ['90002'], { id: 90002 }, Array.from({length: 33}, (_, i) => i + 1)])
+    await assert.rejects(f.configure({ guardPriority }));
+  await f.configure({ guardPriority: [90003, 90002], rotateGuard: true, autoClaim: true, quietTravel: true });
+  await f.api.tick(() => true, { quietTrip: true });
+  assert.equal(f.writes.length, 0);
+  const original = f.guardInfo;
+  let reads = 0;
+  f.guardInfo = () => { f.unowned = ++reads === 1 ? 90003 : 0; return original(); };
+  const changed = await f.api.tick(() => true);
+  assert(changed.changed);
+  assert.equal(f.writes.length, 0);
+  f.guardInfo = original;
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90003 }]]);
+});
+
+test('旧换岗设置只剩休息宠物接班时自动使用它，原守卫仍按出游优先级出发', async t => {
+  const f = rotation(t);
+  f.unowned = 90002;
+  await f.configure({ rotateGuard: true, autoDepart: true, dogPriority: [90001] });
+  await f.api.tick(() => true);
+  assert.equal(f.guard, 90003);
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90003], ['PlaceItem', 90001]]);
+});
+
+test('单开指定看家不依赖免费初始行囊，也不会代领或购买', async t => {
+  const f = rotation(t);
+  f.data.starter = { pending: true };
+  await f.configure({ rotateGuard: true, guardPriority: [90003] });
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90003 }]]);
+  assert.equal(f.guard, 90003);
+});
+
+test('静默与换岗冷却期留出看家首选，有其他空闲宠物才自动出游', async t => {
+  for (const smart of [true, false]) {
+    for (const extra of [true, false]) {
+      const f = rotation(t);
+      if (extra) f.data.trip.owned.push({ dog: 90031 });
+      const { policy, revision } = await f.api.panel();
+      await f.api.configure({ revision, acceptGold: true, policy: { ...policy, rotateGuard: true,
+        guardPriority: [90002], dogPriority: [90002], autoDepart: true, quietTravel: true, smart } });
+      const panel = await f.api.panel();
+      assert.equal(panel.travel.reservedGuard, 90002);
+      await f.api.tick(() => true, { quietTrip: true });
+      if (extra) {
+        assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['PlaceItem', 90031]]);
+        continue;
+      }
+      assert.equal(f.writes.length, 0);
+      f.rejected = Object.assign(new Error('business'), { isServerBusinessError: true, serverErrorCode: 1200033 });
+      await f.api.tick(() => true);
+      f.rejected = null;
+      await f.api.tick(() => true);
+      assert.deepEqual(f.writes, [['DeployDog', { dog: 90002 }]]);
+      f.now += 301;
+      await f.api.tick(() => true);
+      assert.equal(f.guard, 90002);
+      assert.deepEqual(f.writes, Array.from({ length: 2 }, () => ['DeployDog', { dog: 90002 }]));
+    }
+  }
+});
+
+test('首选看家换岗回执丢失时重启后仍不重复换岗、不送出游，重新读到守卫才放行', async t => {
+  const f = rotation(t);
+  await f.configure({ rotateGuard: true, guardPriority: [90002], autoDepart: true });
+  f.rejected = new Error('timeout');
+  await f.api.tick(() => true);
+  f.rejected = null;
+  f.now += 301;
+  f.api = f.make();
+  const pending = await f.api.tick(() => true);
+  assert.equal(pending.travel.canStart, false);
+  assert.equal(pending.travel.guardChanging, true);
+  assert.deepEqual(f.writes, [['DeployDog', { dog: 90002 }]]);
+  f.guard = 90002;
+  assert.equal((await f.api.tick(() => true)).travel.guardChanging, undefined);
+  await f.api.tick(() => true);
+  assert.deepEqual(f.writes.map(([k, v]) => [k, v.dog]), [['DeployDog', 90002], ['PlaceItem', 90001]]);
+});
+
+async function travelFirst(f, changes = {}) {
+  const { policy, revision } = await f.api.panel();
+  return f.api.configure({ revision, acceptGuardGap: true, acceptGold: true, policy: { ...policy, autoDepart: true,
+    rotateGuard: true, travelFirst: true, guardPriority: [90001], dogPriority: [90001], ...changes } });
+}
+const writes = f => f.writes.map(([key, body]) => [key, body.dog ?? 0]);
+
+test('出游优先只在具名名单和专门确认后启用，收回接口使用无内容请求', async t => {
+  const f = rotation(t);
+  const choice = { autoDepart: true, rotateGuard: true, travelFirst: true, guardPriority: [90001], dogPriority: [90001] };
+  await assert.rejects(f.configure(choice), /看家|无人/);
+  for (const changes of [{ guardPriority: [] }, { guardPriority: null }, { rotateGuard: false }, { travelFirst: 'true' }])
+    await assert.rejects(travelFirst(f, changes));
+  assert.equal((await travelFirst(f)).policy.travelFirst, true);
+  await assert.rejects(f.configure({ guardPriority: [90002] }), /看家|无人/);
+  assert.equal((await f.configure({ travelFirst: false })).policy.travelFirst, undefined);
+  assert.deepEqual(f.writes, []);
+  const result = await rpc('WithdrawDog', {}, async (service, method, body) => {
+    assert.equal(service, 'gamepb.dogpb.DogService');
+    assert.equal(method, 'WithdrawDog');
+    assert.equal(body.byteLength, 0);
+    return { body: type('GuardAssignment').encode({ dog: 90001 }).finish() };
+  });
+  assert.equal(Number(result.dog), 90001);
+});
+
+test('出游优先单只看家名单允许首选出发，归来休息期间自动看家', async t => {
+  for (const smart of [true, false]) {
+    const f = rotation(t);
+    await travelFirst(f, { smart });
+    const p = await f.api.tick(() => true);
+    assert.equal(p.travel.guard.current, 0);
+    assert.equal(p.travel.guardDispatch, true);
+    assert.deepEqual(writes(f), [['WithdrawDog', 0]]);
+    f.api = f.make();
+    f.now += 5;
+    await f.api.tick(() => true);
+    assert.deepEqual(writes(f), [['WithdrawDog', 0], ['PlaceItem', 90001]]);
+    await f.api.tick(() => true);
+    assert.equal(f.guard, 0);
+    assert.equal(f.writes.length, 2);
+    f.data.trip.roster = [{ dog: 90001, state: 3 }];
+    f.data.trip.owned[0].until = f.now + 800;
+    delete f.data.trip.start; delete f.data.trip.end;
+    delete f.data.luggage; delete f.data.serial;
+    await f.api.tick(() => true);
+    assert.equal(f.guard, 90001);
+    assert.deepEqual(writes(f).slice(2), [['DeployDog', 90001]]);
+  }
+});
+
+test('出游优先双宠冲突时先交给休息中的备选，收回回执与派遣不在同一轮', async t => {
+  const f = rotation(t);
+  await travelFirst(f, { guardPriority: [90001, 90003] });
+  await f.api.tick(() => true);
+  assert.deepEqual(writes(f), [['DeployDog', 90003]]);
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.deepEqual(writes(f), [['DeployDog', 90003], ['PlaceItem', 90001]]);
+  assert.equal(f.seconds, 1800);
+});
+
+test('出游优先在出发未发出、明确拒绝、行囊改变或窗口过期后优先恢复守卫', async t => {
+  for (const fail of ['rejected', 'unsent', 'empty', 'expired', 'different']) {
+    const f = rotation(t);
+    await travelFirst(f);
+    await f.api.tick(() => true);
+    assert.equal(f.guard, 0);
+    if (fail === 'empty') f.data.inventory = [];
+    if (fail === 'expired') f.now += 90;
+    if (fail === 'different') f.data.inventory[0].id = 8010014;
+    if (['rejected', 'unsent'].includes(fail)) {
+      f.rejected = Object.assign(new Error('refusal'), fail === 'rejected'
+        ? { isServerBusinessError: true, serverErrorCode: 1049008 }
+        : { isLocalRequestRejection: true, outcome: 'not_sent' });
+    }
+    await f.api.tick(() => true);
+    f.rejected = null;
+    f.api = f.make();
+    f.now += 5;
+    await f.api.tick(() => true);
+    assert.equal(f.guard, 90001, fail);
+    assert.equal(f.writes.filter(([k]) => k === 'WithdrawDog').length, 1);
+    assert.equal(f.writes.filter(([k]) => k === 'PlaceItem').length, ['rejected', 'unsent'].includes(fail) ? 1 : 0);
+  }
+});
+
+test('出游优先不会因缺粮、只设看家、静默、守卫休息或资料不完整提前撤岗', async t => {
+  for (const mode of ['empty', 'quiet', 'manual', 'rest', 'incomplete', 'wrongToy', 'pending']) {
+    const f = rotation(t);
+    await travelFirst(f, { dogId: 90001, autoDepart: mode !== 'manual', quietTravel: mode === 'quiet',
+      toyId: mode === 'wrongToy' ? 70110000 : 0 });
+    if (mode === 'empty') f.data.inventory = [];
+    if (mode === 'rest') f.data.trip.owned[0].until = f.now + 120;
+    if (mode === 'incomplete') f.guardInfo = undefined;
+    if (mode === 'pending') f.data.starter = { pending: true };
+    await f.api.tick(() => true, { quietTrip: mode === 'quiet' });
+    assert(!f.writes.some(([m]) => ['WithdrawDog', 'DeployDog', 'PlaceItem'].includes(m)), mode);
+    assert.equal(f.guard, 90001);
+  }
+});
+
+test('出游优先收回无回执时，旧守卫仍在就不重发或擅自派别的宠物', async t => {
+  const f = rotation(t);
+  await travelFirst(f);
+  f.rejected = new Error('timeout');
+  await f.api.tick(() => true);
+  f.rejected = null;
+  f.api = f.make();
+  await f.api.tick(() => true);
+  assert.deepEqual(writes(f), [['WithdrawDog', 0]]);
+  f.now += 130;
+  f.guard = 0;
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.deepEqual(writes(f), [['WithdrawDog', 0], ['DeployDog', 90001]]);
+});
+
+test('出游优先已有空闲首选时直接出发，其他守卫不撤回，之后补上名单看家宠物', async t => {
+  const f = rotation(t);
+  await travelFirst(f, { guardPriority: [90002, 90003], dogPriority: [90002] });
+  await f.api.tick(() => true);
+  await f.api.tick(() => true);
+  assert.deepEqual(writes(f), [['PlaceItem', 90002], ['DeployDog', 90003]]);
 });

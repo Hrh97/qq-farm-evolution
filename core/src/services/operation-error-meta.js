@@ -1,4 +1,6 @@
 'use strict';
+const path = require('node:path');
+const { installedVersion } = require('./program-version');
 /**
  * 跨 Worker 传输的操作错误元数据（无状态白名单校验，2026-10-30 奶茶 502 定位修复）。
  *
@@ -51,6 +53,21 @@ function collectOperationErrorMeta(error) {
 
 // Only a known local precondition or a proven read refusal can be relayed.
 // Never suggest a retry for an operation whose outcome is unknown.
+const version = installedVersion(path.resolve(__dirname, '../../..'));
+const diagnosticDetails = version ? `版本 ${version} 和诊断码` : '程序版本和诊断码';
+const TRAVEL_SECTIONS = Object.freeze({
+  FORMAT: '文件版本不兼容，请核对生成该记录的程序版本',
+  OWNER: '记录归属与当前账号不符，请核对账号和数据目录',
+  REVISION: '修订号异常，不能覆盖已有记录',
+  POLICY: '托管选项无法恢复',
+  ORDERS: '存在无法识别的操作记录，禁止重复提交',
+  GOLD: '金币额度与扣款记录不一致，禁止重复补购',
+  GUARD: '换岗记录不完整，禁止重复换岗',
+  CONTACTS: '同游冷却记录异常，禁止重复响应邀请',
+  POSTCARDS: '明信片或碎片记录不完整，禁止重复收发和兑换',
+  REWARDS: '奖励领取记录不完整，禁止重复领取',
+  HISTORY: '日记记录异常',
+});
 const TRAVEL_ERRORS = Object.freeze({
   COMMERCE_OWNER: [409, '账号连接已变化，请刷新行程'],
   COMMERCE_BUSY: [409, '另一笔操作正在处理，请稍后刷新'],
@@ -58,10 +75,25 @@ const TRAVEL_ERRORS = Object.freeze({
   TRAVEL_CURSOR: [400, '日记页码无效，请从第一页重新查看'],
   TRAVEL_READ_LIMIT: [429, '本次查询未发出，稍后刷新即可'],
   TRAVEL_READ_REFUSED: [409, '当前无法读取游历信息，请稍后刷新'],
+  FEATURE_JOURNAL_INVALID: [503, `游历操作记录格式校验失败，已暂停操作。请保留原记录并反馈${diagnosticDetails} FEATURE_JOURNAL_INVALID`],
+  FEATURE_JOURNAL_UNREADABLE: [503, `游历操作记录无法读取，已暂停操作。请保留原记录并反馈${diagnosticDetails} FEATURE_JOURNAL_UNREADABLE`],
 });
 
+function isFeatureJournalReadError(error) {
+  return error?.code === 'FEATURE_JOURNAL_INVALID' || error?.code === 'FEATURE_JOURNAL_UNREADABLE';
+}
+
 function travelPanelError(code) {
-  if (typeof code !== 'string' || !Object.hasOwn(TRAVEL_ERRORS, code)) return null;
+  if (typeof code !== 'string') return null;
+  const prefix = 'FEATURE_JOURNAL_INVALID/';
+  if (code.startsWith(prefix)) {
+    const section = code.slice(prefix.length);
+    if (!Object.hasOwn(TRAVEL_SECTIONS, section)) return null;
+    return { status: 503, code: 'FEATURE_JOURNAL_INVALID',
+      message: '游历操作记录格式校验失败，已暂停操作。' + TRAVEL_SECTIONS[section]
+        + '。请保留原记录，只需反馈' + diagnosticDetails + ' ' + code + '，请勿上传账号文件。' };
+  }
+  if (!Object.hasOwn(TRAVEL_ERRORS, code)) return null;
   const [status, message] = TRAVEL_ERRORS[code];
   return { status, message };
 }
@@ -73,7 +105,10 @@ function collectTravelErrorMeta(method, error) {
     if (strictServerBusinessError(error)) return { travelCode: 'TRAVEL_READ_REFUSED' };
   }
   if (error.isGovernedRejection || error.isServerBusinessError || error.serverErrorCode != null) return null;
-  if (['COMMERCE_OWNER', 'COMMERCE_BUSY', 'TRAVEL_STALE', 'TRAVEL_CURSOR'].includes(error.code)) {
+  if (error.code === 'FEATURE_JOURNAL_INVALID' && typeof error.section === 'string'
+    && Object.hasOwn(TRAVEL_SECTIONS, error.section)) return { travelCode: error.code + '/' + error.section };
+  if (isFeatureJournalReadError(error)
+    || ['COMMERCE_OWNER', 'COMMERCE_BUSY', 'TRAVEL_STALE', 'TRAVEL_CURSOR'].includes(error.code)) {
     return { travelCode: error.code };
   }
   return null;
@@ -146,6 +181,7 @@ module.exports = {
   classifyWriteFailure,
   collectTravelErrorMeta,
   travelPanelError,
+  isFeatureJournalReadError,
   bagSaleErrorStatus,
   strictBudgetRejection,
   collectOperationErrorMeta,

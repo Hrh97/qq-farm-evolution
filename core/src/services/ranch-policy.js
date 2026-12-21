@@ -4,18 +4,21 @@ const market = require('./ranch-market');
 const cans = require('./ranch-task-cans');
 const { BUCKETS } = require('../config/ranch-cans');
 
-const DEFAULT_POLICY = Object.freeze({ enabled: false, harvest: true, produce: true, clean: true, tasks: true,
+const shine = require('./ranch-shine');
+const DEFAULT_POLICY = Object.freeze({ enabled: false, shineResearch: false, shineRaise: false, shineDisplay: false,
+  shinePineLimit: 1000, shineTicketLimit: 6000, shineCouponLimit: 0, shinePineReserve: 0, shineTicketReserve: 0,
+  shineColor: 0, shineCollectSet: false, shineAnimal: '', harvest: true, produce: true, clean: true, tasks: true,
   growGrass: false, grassLow: 100, grassTarget: 300, grassMaxPlots: 4, grassSeedDailyGold: 0,
   smartFeed: false, smartFeedThreshold: 0, grassEnabled: false, grassDailyLimit: 0, grassReserve: 0,
   placeEnabled: false, cubId: '', ranchId: '', cubDailyLimit: 0, cubReserve: 0,
   buyEnabled: false, shopId: '5', goodsId: '', purchaseCount: 1, currencyId: '1007', currencyDailyLimit: 0, currencyReserve: 0,
   stockCoop: false, stockShed: false, useGiantCubs: false, buyMissingCubs: true, stockBudgetMode: 'live', eggSale: false,
-  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false,
+  sellProducts: false, friendSteal: false, friendClean: false, mallGift: false, albumRewards: false,
   friendMosquito: false, mosquitoTarget: '', mosquitoDailyLimit: 0,
   marketEnabled: false, marketAllGoods: false, marketItemIds: Object.freeze([]), marketPerItem: 1, marketDiscount: 80,
   marketDungLimit: 0, marketTicketLimit: 0, marketPineLimit: 0,
   marketDungReserve: 0, marketTicketReserve: 0, marketPineReserve: 0,
-  canEnabled: false, canBucketId: '', canBucketIds: null, canRanchId: '', canStage: 0, canDailyMinutes: 0, canReserveMinutes: 0,
+  canEnabled: false, canBucketId: '', canBucketIds: null, canRanchId: '', canStage: 0, canAdditional: [], canDailyMinutes: 0, canReserveMinutes: 0,
   canRefill: false, canRefillDailyLimit: 0, canRefillReserve: 0,
   canOrdinaryReserveMinutes: 0, canOrganicReserveMinutes: 0, canOrdinaryRefillReserve: 0, canOrganicRefillReserve: 0,
   upgradeEnabled: false, upgradeAdditional: Object.freeze([]), upgradeFacilityId: '', upgradeTargetLevel: 0, upgradeDailyLimit: 0, upgradeReserve: 0 });
@@ -36,6 +39,11 @@ const SLOTS = [
   upgradeSlot,
   { action: 'exchange', key: 'marketEnabled', view: 'market' },
   canSlot,
+  { action: 'place', key: 'shineRaise', shine: true },
+  { action: 'research', key: 'shineResearch', shine: true, view: 'lab' },
+  { action: 'displayShine', key: 'shineDisplay', shine: true, view: 'exhibit' },
+  { action: 'claimAlbum', key: 'albumRewards', view: 'album' },
+  { action: 'claimShineGift', key: 'shineGifts', shine: true, view: 'exhibit' },
 ];
 const upgradeActions = new Set(['upgrade', 'completeUpgrade']);
 const maxUpgradeLevel = Math.max(...model.metadata.facilities.map(row => row.level));
@@ -70,8 +78,10 @@ function fixedConfigured(policy, action) {
 }
 
 function slotEnabled(policy, slot) {
+  if (slot?.key === 'shineGifts') return policy.harvest === true;
   if (!slot || (!policy[slot.key] && !(slot.feed && policy.growGrass))) return false;
   const { action } = slot;
+  if (slot.shine) return true;
   if (slot.cans) return Boolean(policy.canRanchId && cans.selectedBuckets(policy).length
     && [1, 2, 3, 4].includes(policy.canStage) && policy.canDailyMinutes > 0 && (!policy.canRefill || policy.canRefillDailyLimit > 0));
   if (action === 'exchange') return (policy.marketAllGoods || policy.marketItemIds.length > 0)
@@ -84,6 +94,13 @@ function slotEnabled(policy, slot) {
   return !['place', 'buy'].includes(action) || (!fixedOwnedByStock(policy, action) && fixedConfigured(policy, action));
 }
 
+// Zero follows the current game's quota. A positive value is an optional
+// account-wide budget, shared by all targets and retained across restarts.
+function mosquitoAllowed(policy, usage) {
+  const cap = policy.mosquitoDailyLimit;
+  return Number.isSafeInteger(cap) && cap >= 0 && (cap === 0 || BigInt(usage.mosquito || 0) < BigInt(cap));
+}
+
 function actionSlot(action, index) {
   return index === undefined ? SLOTS.find(row => row.action === action) : SLOTS[index];
 }
@@ -92,6 +109,7 @@ function isAutomaticActionEnabled(policy, action, index) {
   const slot = actionSlot(action, index);
   return policy.enabled && slotEnabled(policy, slot)
     && (slot.cans ? action === 'feedCan' || (action === 'fillCan' && policy.canRefill) : slot.upgrade ? upgradeActions.has(action)
+      : slot.key === 'shineResearch' ? ['activateLab', 'research'].includes(action)
       : slot.feed ? ['addGrass', 'buy'].includes(action) : slot.type ? ['place', 'buy'].includes(action) : slot.action === action);
 }
 
@@ -106,6 +124,12 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
         if (!Number.isInteger(row?.targetLevel) || row.targetLevel < 2 || row.targetLevel > maxUpgradeLevel)
           throw new Error('请为每座设施选择有效目标等级');
         return { facilityId: model.positiveId(row.facilityId), targetLevel: row.targetLevel };
+      });
+    } else if (key === 'canAdditional') {
+      if (!Array.isArray(value[key]) || value[key].length > 15) throw new Error('最多选择 16 个加速栏舍');
+      result[key] = value[key].map(row => {
+        if (![1, 2, 3, 4].includes(row?.stage)) throw new Error('请为每个栏舍选择加速阶段');
+        return { ranchId: model.positiveId(row.ranchId), stage: row.stage };
       });
     } else if (key === 'canBucketIds') {
       if (value[key] === null) continue;
@@ -128,11 +152,23 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
         throw new Error('集市货币保留量须填写非负整数');
       if (key === 'smartFeedThreshold' && !Number.isSafeInteger(value[key]))
         throw new Error('智能供草的补草阈值必须为非负整数');
+      if (key === 'mosquitoDailyLimit' && !Number.isSafeInteger(value[key]))
+        throw new Error('放蚊子次数必须是非负整数');
       const n = Number(value[key]);
-      if (!Number.isSafeInteger(n) || n < 0 || n > 1000000000) throw new Error('自动化数量或额度无效');
+      if (!Number.isSafeInteger(n) || n < 0 || (key !== 'mosquitoDailyLimit' && n > 1000000000)) throw new Error('自动化数量或额度无效');
       result[key] = n;
     } else result[key] = value[key] === '' ? '' : model.positiveId(value[key]);
   }
+  if (result.shineCollectSet && result.shineAnimal)
+    throw new Error('收集四个品种与持续培育指定动物只能选择一项');
+  if (result.shineColor > 5 || (result.shineAnimal && !shine.breeds.some(x => x.animalId === result.shineAnimal)))
+    throw new Error('请选择可培育的动物和装扮加成');
+  if (result.shineResearch && (!result.shineTicketLimit || (!result.shinePineLimit && !result.shineCouponLimit)))
+    throw new Error('请设置每日金券上限，以及松果或点券上限');
+  const rooms = cans.roomRules(result);
+  if (result.canAdditional.length && (!result.canRanchId || ![1, 2, 3, 4].includes(result.canStage)))
+    throw new Error('请先选择第一个加速栏舍和阶段');
+  if (new Set(rooms.map(room => room.ranchId)).size !== rooms.length) throw new Error('同一加速栏舍只能选择一次');
   if (result.canEnabled) {
     const reserveKeys = result.canBucketIds === null ? [{ minutes: 'canReserveMinutes', items: 'canRefillReserve' }]
       : result.canBucketIds.map(id => cans.BUCKET_RESERVES[id]);
@@ -149,9 +185,8 @@ function normalizePolicy(value, { previous, fromStorage = false } = {}) {
       result.canRefillReserve = result[keys.items];
     }
   }
-  if (result.friendMosquito && (!result.mosquitoTarget || !Number.isInteger(value.mosquitoDailyLimit)
-    || result.mosquitoDailyLimit < 1 || result.mosquitoDailyLimit > 3))
-    throw new Error('请指定牧场好友，并设置每天放蚊子 1 至 3 次');
+  if (result.friendMosquito && !result.mosquitoTarget)
+    throw new Error('请指定放蚊子的牧场好友');
   const upgrades = upgradeTargets(result);
   if (new Set(upgrades.map(row => row.facilityId)).size !== upgrades.length) throw new Error('同一设施只能选择一次');
   if (result.upgradeEnabled && (!slotEnabled(result, upgradeSlot)
@@ -312,6 +347,11 @@ function fixedBuy(policy, state, usage) {
 }
 
 function chooseStock(policy, state, type, usage) {
+  if (policy.shineRaise && type === 1) {
+    const priority = shine.inspect(policy, state, 'place');
+    if (priority.selected) return { reason: 'shine_priority' };
+    if (priority.reason === 'shine_shelf') return priority;
+  }
   const useLiveBudget = liveStock(policy);
   const need = cubNeed(policy, state, type, useLiveBudget);
   if (need.reason) return { reason: need.reason };
@@ -431,11 +471,18 @@ function chooseSmartFeed(policy, state, inventoryOnly = false) {
   return { selected: { action: 'buy', input: { shopId: FEED_SHOP, goodsId: FEED_GOODS, count: Number(quantity.count) } } };
 }
 
-function allowance(policy, plan, raw, usage, slot, now) {
+function allowance(policy, plan, raw, usage, slot, now, nextCanRanchId) {
   if (!isAutomaticActionEnabled(policy, plan.action, slot)) return false;
   const currentSlot = actionSlot(plan.action, slot);
+  if (currentSlot.key === 'albumRewards') {
+    const reward = model.normalizeState(raw, now).album?.reward;
+    return plan.action === 'claimAlbum' && plan.payload?.type === 102 && !plan.costItems.length && !!reward
+      && JSON.stringify(plan.albumLevels) === JSON.stringify(reward.levels)
+      && JSON.stringify(plan.expectedRewards) === JSON.stringify(reward.items);
+  }
+  if (currentSlot.shine) return shine.allows(policy, model.normalizeState(raw, now), plan, usage);
   if (currentSlot.cans) {
-    const next = cans.planStep(raw, now, policy, usage).plan;
+    const next = cans.planStep(raw, now, policy, usage, nextCanRanchId).plan;
     // A shorter remaining phase may cost less, but the approved target and batch cannot change.
     return next?.action === plan.action && plan.count === 1 && next.bucketId === plan.bucketId
       && JSON.stringify(next.canTarget) === JSON.stringify(plan.canTarget)
@@ -464,7 +511,7 @@ function allowance(policy, plan, raw, usage, slot, now) {
     && plan.costItems.every(row => row.id === model.EGG_ITEM);
   if (currentSlot.key === 'sellProducts') return plan.productSale === true && plan.costItems.length > 0;
   if (plan.action === 'placeMosquito') return plan.payload.host_gid === policy.mosquitoTarget
-    && plan.count === 1 && !plan.costItems.length && BigInt(usage.mosquito || 0) < BigInt(policy.mosquitoDailyLimit);
+    && plan.count === 1 && !plan.costItems.length && mosquitoAllowed(policy, usage);
   if (currentSlot.friend) return !!plan.payload.host_gid && plan.costItems.length === 0;
   if (currentSlot.feed || currentSlot.type || plan.action === 'buy' || plan.action === 'addGrass') {
     const state = model.normalizeState(raw, now);
@@ -502,12 +549,14 @@ function allowance(policy, plan, raw, usage, slot, now) {
 function chooseAction(policy, state, slot, usage = {}) {
   if (!slotEnabled(policy, SLOTS[slot])) return null;
   const { action, type, feed } = SLOTS[slot];
+  if (SLOTS[slot].shine) return shine.inspect(policy, state, action, usage).selected || null;
   if (action === 'exchange') return market.inspect(policy, state, usage).selected;
   if (feed) return chooseSmartFeed(policy, state).selected;
   if (type) return chooseStock(policy, state, type, usage).selected;
   if (action === 'harvest' && (state.animals.some(x => x.canHarvest) || state.facilities.some(x => x.ranch?.shelves.some(s => s.canCollect)))) return { action, input: { all: true } };
   if (action === 'produce' && state.animals.some(x => x.canProduce)) return { action, input: { all: true } };
   if (action === 'clean' && state.facilities.some(x => x.ranch?.hazards.length)) return { action, input: {} };
+  if (action === 'claimAlbum' && state.album?.canClaim && state.album.reward) return { action, input: {} };
   if (action === 'claimMallGift' && state.mallGift?.status === 'ready') return { action, input: {} };
   if (action === 'claimTasks' && state.tasks?.some(x => x.canClaim)) return { action, input: { all: true } };
   if (SLOTS[slot].key === 'sellProducts') {
@@ -553,6 +602,7 @@ function inspectUpgrade({ facilityId, targetLevel }, state) {
 function inspectAction(policy, state, slot, usage) {
   const config = SLOTS[slot];
   if (!slotEnabled(policy, config)) return {};
+  if (config.shine) return shine.inspect(policy, state, config.action, usage);
   if (config.upgrade) {
     const targets = upgradeTargets(policy);
     const start = targets.findIndex(row => row.facilityId === state.nextUpgrade);
@@ -575,6 +625,10 @@ function inspectAction(policy, state, slot, usage) {
     const task = model.eggSaleTask(state.tasks);
     return task?.unlocked && !task.claimed && !task.canClaim ? { reason: 'no_sellable_eggs' } : {};
   }
+  if (config.key === 'albumRewards') {
+    if (!state.album?.unlocked) return { reason: 'album_locked' };
+    return { reason: state.album.canClaim ? 'album_levels_unavailable' : 'album_collected' };
+  }
   if (config.key === 'mallGift') return { reason: {
     claimed: 'mall_gift_claimed', unavailable: 'mall_gift_unavailable', unconfirmed: 'mall_gift_unconfirmed', unknown: 'result_unconfirmed',
   }[state.mallGift?.status] };
@@ -595,5 +649,5 @@ function inspectAction(policy, state, slot, usage) {
   return {};
 }
 
-module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, allowance, chooseAction,
+module.exports = { DEFAULT_POLICY, SLOTS, STOCK_SHOP, FEED_SHOP, FEED_GOODS, targetTypes, normalizePolicy, dayKey, mosquitoAllowed, allowance, chooseAction,
   upgradeTargets, chooseStock, chooseSmartFeed, feedDemand, inspectAction, slotEnabled, isAutomaticActionEnabled, upgradeActions };

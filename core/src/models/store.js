@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { configuredClientVersion } = require('../runtime/client-runtime-version');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
+const { normalizeFriendBadTarget, validFriendBadControl } = require('./friend-bad-target');
 const milkTeaPolicy = require('../services/milk-tea-auto-policy');
 const { parsePauseUntilMs, normalizePauseUntil, getDailyQuietRemainMs } = require('../utils/pause-until');
 const {
@@ -422,6 +423,7 @@ const DEFAULT_ACCOUNT_CONFIG = {
     plantingStrategy: 'max_exp',
     preferredSeedId: 0,
     prioritize2x2Crops: false,
+    friendBadTarget: '',
     friendBadRetryDate: '',
     intervals: DEFAULT_INTERVALS,
     friendQuietHours: DEFAULT_QUIET_HOURS,
@@ -561,6 +563,9 @@ function normalizeOfflineReminder(raw) {
 
     return {
         channel,
+        goCqHttpBotQq: String(input.goCqHttpBotQq ?? '').trim(),
+        goCqHttpTarget: String(input.goCqHttpTarget || '').trim(),
+        webhookTokenMode: input.webhookTokenMode === 'bearer' ? 'bearer' : 'body',
         reloginUrlMode,
         endpoint,
         token,
@@ -714,6 +719,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
         watchlistFriendGids: watchlistFriendGids.map(Number).filter(n => Number.isFinite(n) && n > 0),
         // 显式深拷贝：避免多账号/多次克隆共享同一 nested intents 引用
         watchlistResetMeta: cloneWatchlistResetMeta(config.watchlistResetMeta),
+        friendBadTarget: normalizeFriendBadTarget(config.friendBadTarget),
         autoBadFriendGids: autoBadFriendGids.map(Number).filter(n => Number.isFinite(n) && n > 0),
         plantingStrategy: ALLOWED_PLANTING_STRATEGIES.includes(String(config.plantingStrategy || ''))
             ? String(config.plantingStrategy) : DEFAULT_ACCOUNT_CONFIG.plantingStrategy,
@@ -781,6 +787,7 @@ const globalConfig = {
     ui: { theme: 'light' },
     offlineReminder: { ...DEFAULT_OFFLINE_REMINDER },
     userOfflineReminders: {},
+    accountOfflineReminders: {},
     adminPasswordHash: '',
     announcement: { content: '', showOnce: true, updatedAt: 0 },
     announcementReadRecords: {},
@@ -849,6 +856,7 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.prioritize2x2Crops !== undefined && input.prioritize2x2Crops !== null) {
         cfg.prioritize2x2Crops = input.prioritize2x2Crops === true;
     }
+    cfg.friendBadTarget = normalizeFriendBadTarget(input.friendBadTarget);
     cfg.friendBadRetryDate = /^\d{4}-\d{2}-\d{2}$/.test(String(input.friendBadRetryDate || ''))
         ? String(input.friendBadRetryDate) : '';
 
@@ -1037,7 +1045,8 @@ function setAccountConfigSnapshot(accountId, config, save = true) {
 function removeAccountConfig(accountId) {
     const id = resolveAccountId(accountId);
     if (!id) return;
-    if (globalConfig.accountConfigs[id]) {
+    if (globalConfig.accountConfigs[id] || Object.hasOwn(globalConfig.accountOfflineReminders, id)) {
+        delete globalConfig.accountOfflineReminders[id];
         delete globalConfig.accountConfigs[id];
         saveGlobalConfig();
     }
@@ -1104,6 +1113,7 @@ function loadGlobalConfig() {
                 }
             }
         }
+        globalConfig.accountOfflineReminders = normalizeAccountReminders(data.accountOfflineReminders);
         if (data.offlineReminder && typeof data.offlineReminder === 'object') {
             const adminReminder = normalizeOfflineReminder(data.offlineReminder);
             if (!globalConfig.userOfflineReminders.admin) {
@@ -1274,6 +1284,7 @@ function sanitizeGlobalConfigBeforeSave() {
         cleanReminders[id] = normalizeOfflineReminder(val);
     }
     globalConfig.userOfflineReminders = cleanReminders;
+    globalConfig.accountOfflineReminders = normalizeAccountReminders(globalConfig.accountOfflineReminders);
 
     const rawProtocols = globalConfig.userDeviceProtocols && typeof globalConfig.userDeviceProtocols === 'object'
         ? globalConfig.userDeviceProtocols : {};
@@ -1359,6 +1370,7 @@ function getConfigSnapshot(accountId) {
         plantingStrategy: cfg.plantingStrategy,
         preferredSeedId: cfg.preferredSeedId,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
+        friendBadTarget: cfg.friendBadTarget,
         friendBadRetryDate: readFriendBadRetryDate(accountId) ?? String(cfg.friendBadRetryDate || ''),
         requestPolicy: { ...cfg.requestPolicy },
         intervals: { ...cfg.intervals },
@@ -1439,6 +1451,7 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
     if (patch.prioritize2x2Crops !== undefined && patch.prioritize2x2Crops !== null) {
         cfg.prioritize2x2Crops = patch.prioritize2x2Crops === true;
     }
+    if (patch.friendBadTarget !== undefined) cfg.friendBadTarget = normalizeFriendBadTarget(patch.friendBadTarget);
     if (patch.friendBadRetryDate !== undefined && patch.friendBadRetryDate !== null) {
         const retryDate = String(patch.friendBadRetryDate || '');
         cfg.friendBadRetryDate = /^\d{4}-\d{2}-\d{2}$/.test(retryDate) ? retryDate : '';
@@ -1533,6 +1546,27 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
 }
 
 function setAutomation(key, value, accountId) {
+    if (key === 'friend_bad_control') {
+        if (!validFriendBadControl(value) || !resolveAccountId(accountId)) throw new Error('请选择有效的捣乱范围');
+        const previous = getAccountConfigSnapshot(accountId);
+        const { friend, friend_bad, target } = value;
+        const resume = friend_bad && !previous.automation.friend_bad;
+        const patch = { automation: { friend, friend_bad }, friendBadTarget: target };
+        if (resume) patch.friendBadRetryDate = '';
+        // Publish one snapshot. A failed save cannot enable the old target.
+        applyConfigSnapshot(patch, { accountId, persist: false });
+        let saved = false;
+        try {
+            saveGlobalConfig({ throwOnError: true });
+            saved = true;
+            if (resume) saveFriendBadRetryDate('', accountId, { required: true });
+        } catch (error) {
+            setAccountConfigSnapshot(accountId, previous, false);
+            if (saved) saveGlobalConfig({ throwOnError: true });
+            throw error;
+        }
+        return getConfigSnapshot(accountId);
+    }
     // Publish the sale switch and scope together so no worker sees a newly
     // enabled switch paired with the previously saved sale scope.
     if (key === 'sell_fruit_control' || key === 'sell_fruit_scope') {
@@ -1825,6 +1859,10 @@ function setWatchlistConfig(accountId, gids, intentGids) {
     return getConfigSnapshot(id);
 }
 
+function getFriendBadTarget(accountId) {
+    return getAccountConfigSnapshot(accountId).friendBadTarget;
+}
+
 function getAutoBadFriendGids(accountId) {
     return [...getAccountConfigSnapshot(accountId).autoBadFriendGids || []];
 }
@@ -1902,32 +1940,73 @@ function setUITheme(theme) {
     return applyConfigSnapshot({ ui: { theme: raw === 'light' ? 'light' : 'dark' } });
 }
 
-function getOfflineReminder(username) {
+// Keep push credentials outside reusable automation plans and worker snapshots.
+// An override belongs to the pair (game account, panel owner). Deletion timing
+// remains a separate panel-user setting and is never copied into an override.
+function normalizeAccountReminders(input) {
+    const result = Object.create(null);
+    if (input && typeof input === 'object') {
+        for (const [id, value] of Object.entries(input)) {
+            if (id && typeof value?.username === 'string' && value.username && value.config) {
+                result[id] = { username: value.username, config: normalizeOfflineReminder({ ...value.config, offlineDeleteSec: 0 }) };
+            }
+        }
+    }
+    return result;
+}
+
+function getAccountOfflineReminder(username, accountId) {
+    const entry = globalConfig.accountOfflineReminders[String(accountId || '')];
+    return username && entry?.username === username ? normalizeOfflineReminder(entry.config) : null;
+}
+
+function getOfflineReminder(username, accountId) {
     if (!username) return normalizeOfflineReminder(globalConfig.offlineReminder);
-    const userReminder = globalConfig.userOfflineReminders && globalConfig.userOfflineReminders[username];
-    if (userReminder) return normalizeOfflineReminder(userReminder);
-    return normalizeOfflineReminder({});
+    const override = accountId && getAccountOfflineReminder(username, accountId);
+    return override || normalizeOfflineReminder(globalConfig.userOfflineReminders?.[username] || {});
+}
+
+function persistReminders(patch) {
+    const before = Object.fromEntries(Object.keys(patch).map(key => [key, globalConfig[key]]));
+    Object.assign(globalConfig, patch);
+    try {
+        saveGlobalConfig({ throwOnError: true });
+    } catch (err) {
+        Object.assign(globalConfig, before);
+        throw err;
+    }
 }
 
 function setOfflineReminder(config, username) {
-    if (!username) {
-        const current = normalizeOfflineReminder(globalConfig.offlineReminder);
-        globalConfig.offlineReminder = normalizeOfflineReminder({ ...current, ...config || {} });
-        saveGlobalConfig();
-        return getOfflineReminder();
-    }
-    if (!globalConfig.userOfflineReminders) globalConfig.userOfflineReminders = {};
-    const current = normalizeOfflineReminder(globalConfig.userOfflineReminders[username] || {});
-    globalConfig.userOfflineReminders[username] = normalizeOfflineReminder({ ...current, ...config || {} });
-    saveGlobalConfig();
+    const next = normalizeOfflineReminder({ ...getOfflineReminder(username), ...config });
+    persistReminders(username
+        ? { userOfflineReminders: { ...globalConfig.userOfflineReminders, [username]: next } }
+        : { offlineReminder: next });
     return getOfflineReminder(username);
 }
 
-function deleteUserOfflineReminder(username) {
-    if (globalConfig.userOfflineReminders && globalConfig.userOfflineReminders[username]) {
-        delete globalConfig.userOfflineReminders[username];
-        saveGlobalConfig();
+function setAccountOfflineReminder(config, username, accountId) {
+    const id = String(accountId || '');
+    const owner = id && username && getAccounts().accounts.find(account => String(account.id) === id);
+    if (!owner || owner.username !== username) throw new Error('只能修改本人游戏账号的提醒');
+    const updates = { ...globalConfig.accountOfflineReminders };
+    if (config === null) delete updates[id];
+    else {
+        const previous = getAccountOfflineReminder(username, id);
+        updates[id] = { username, config: normalizeOfflineReminder({ ...previous, ...config, offlineDeleteSec: 0 }) };
     }
+    persistReminders({ accountOfflineReminders: updates });
+    return getAccountOfflineReminder(username, id);
+}
+
+function deleteUserOfflineReminder(username) {
+    const users = { ...globalConfig.userOfflineReminders };
+    const updates = { ...globalConfig.accountOfflineReminders };
+    delete users[username];
+    for (const [id, entry] of Object.entries(updates)) {
+        if (entry.username === username) delete updates[id];
+    }
+    persistReminders({ userOfflineReminders: users, accountOfflineReminders: updates });
 }
 
 
@@ -2057,6 +2136,7 @@ function addOrUpdateAccount(account, options = {}) {
     const data = loadAccountsWithHarvestLinks({ allowMissing: true });
     let accountId = '';
     let created = false;
+    let ownerChanged = false;
     const nextAvatar = account.avatar || account.avatarUrl || account.avatar_url;
     const nextOpenId = account.openId || account.open_id;
 
@@ -2065,6 +2145,7 @@ function addOrUpdateAccount(account, options = {}) {
         const idx = data.accounts.findIndex(a => a.id === account.id);
         if (idx >= 0) {
             const previous = data.accounts[idx];
+            ownerChanged = account.username !== undefined && previous.username !== account.username;
             const rebound = ['username', 'platform', 'wxid'].some(key => account[key] !== undefined
                 && String(account[key] || '') !== String(previous[key] || ''));
             const credentialGeneration = options.newAuthorization === true || rebound || !validGeneration(previous.credentialGeneration)
@@ -2121,6 +2202,11 @@ function addOrUpdateAccount(account, options = {}) {
         });
     }
 
+    if ((created || ownerChanged) && Object.hasOwn(globalConfig.accountOfflineReminders, accountId)) {
+        const updates = { ...globalConfig.accountOfflineReminders };
+        delete updates[accountId];
+        persistReminders({ accountOfflineReminders: updates });
+    }
     saveAccounts(data);
     if (accountId) {
         const username = String(account.username || '').trim();
@@ -2595,6 +2681,7 @@ module.exports = {
     setWatchlistConfig,
     readWatchlistStateMirror,
     writeWatchlistStateMirror,
+    getFriendBadTarget,
     getAutoBadFriendGids,
     setAutoBadFriendGids,
     getStealDelaySeconds,
@@ -2609,6 +2696,8 @@ module.exports = {
     getUI,
     setUITheme,
     getOfflineReminder,
+    getAccountOfflineReminder,
+    setAccountOfflineReminder,
     setOfflineReminder,
     deleteUserOfflineReminder,
     getAccounts,

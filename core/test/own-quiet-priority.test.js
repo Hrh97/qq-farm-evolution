@@ -42,6 +42,7 @@ function harness({ initial = [growing(1, base)], snapshot, multiSeason = false, 
         lands = lands.map(land => ids.includes(land.id) ? { ...land, ...(seasonOf(land.id) ? growing(land.id, now + 60) : dead(land.id)) } : land);
         return { land: lands.filter(land => ids.includes(land.id)) }; },
       farming(ids) { if (!care) throw new Error('unexpected Farming'); calls.push(['Farming', [...ids]]); }, unlockLand() { throw new Error('unexpected unlock'); }, upgradeLand() { throw new Error('unexpected upgrade'); } },
+    './harvest-capacity': require('../src/services/harvest-capacity'),
     './farm-land-analyzer': analyzer,
     './farm-fertilizer': { runFertilizerByConfig: async ids => calls.push(['Fertilize', [...ids]]) },
     './planting-service': { autoPlantEmptyLands: async (deadIds, emptyIds, _lands, options) => {
@@ -532,4 +533,111 @@ test('手动一键务农合并缺水、草和虫的地块，自动跳过草虫�
   ]);
   assert.ok(manual.actions.includes('一键务农草2/虫2/水2'));
   assert.ok(automatic.actions.includes('一键务农水2'));
+});
+
+test('施肥回执提前唤醒抢收且保留其他地块，换季和不完整回执不覆盖原日程', async () => {
+  const h = harness({ initial: [growing(1, base + 7200), growing(2, base + 3600), growing(3, base + 7200)] });
+  await h.strike();
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 3600) * 1000);
+  const events = [];
+  h.events.on('ownMaturityChanged', e => events.push(e));
+  h.events.emit('ownFertilized', [growing(1, base + 1800), growing(3, base + 1800)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 1800) * 1000);
+  assert.deepEqual(Array.from(events.at(-1).landIds), [1, 3]);
+  const nextSeason = growing(1, base + 15);
+  nextSeason.plant.season = 2;
+  h.events.emit('ownFertilized', [nextSeason, empty(3)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 1800) * 1000);
+  h.events.emit('landsChanged', [empty(1), empty(3)]);
+  assert.equal(h.farm.getNextMatureDueAtMs(), (base + 3600) * 1000);
+  h.farm.stopFarmCheckLoop();
+  assert.equal(h.events.listenerCount('ownFertilized'), 0);
+});
+
+test('活动进度只汇总本账号目标作物，跟随施肥和收获更新，不触发额外读地', async () => {
+  const other = growing(2, base + 600);
+  other.plant.id = 1002;
+  const h = harness({ initial: [growing(1, base + 7200), other, growing(3, base + 3600)] });
+  await h.strike();
+  const peek = id => JSON.parse(JSON.stringify(h.farm.getCropProgress(id)));
+  const before = h.calls.length;
+  assert.deepEqual(peek(1001), { count: 2, nextAt: base + 3600 });
+  assert.deepEqual(peek(3003), { count: 0, nextAt: null });
+  assert.equal(peek(0), null);
+  assert.equal(h.calls.length, before);
+  h.events.emit('ownFertilized', [growing(1, base + 1800)]);
+  assert.deepEqual(peek(1001), { count: 2, nextAt: base + 1800 });
+  h.events.emit('landsChanged', [empty(1), empty(3)]);
+  assert.deepEqual(peek(1001), { count: 0, nextAt: null });
+  h.farm.stopFarmCheckLoop();
+  assert.equal(peek(1002), null);
+});
+
+test('提前收获只公布本次确认的作物种类，不携带相邻地块或原始回包', async () => {
+  const plum = growing(1, base);
+  plum.plant.id = 1020017;
+  const h = harness({ initial: [plum, growing(2, base + 600)] });
+  const events = [];
+  h.events.on('farmHarvested', e => events.push(e));
+  await h.strike();
+  assert.equal(events.length, 1);
+  const event = events[0];
+  assert.deepEqual([...event.cropIds], [1020017]);
+  assert.deepEqual([...event.fruitIds], []);
+  assert.equal(event.quietPriority, true);
+  assert.equal(event.reply, undefined);
+  assert.equal(event.items, undefined);
+  assert.equal(h.calls.filter(row => row[0] === 'Harvest').length, 1);
+});
+
+function workerStrike(h, override = {}) {
+  const text = fs.readFileSync(path.resolve(__dirname, '../src/core/worker.js'), 'utf8');
+  const from = text.indexOf('async function runOwnHarvestStrike() {');
+  const to = text.indexOf('\n}', from);
+  assert(from > 0 && to > from);
+  let active = false;
+  const ctx = {
+    loginReady: true, friendSyncPaused: false, ownHarvestStrikeRunning: false, harvestSellRunning: false,
+    ownHarvestRetryAttempt: 0, lastOwnHarvestFailureLogAt: 0, OWN_HARVEST_RESERVE_MS: 10000,
+    ownHarvestDueAt: () => base * 1000, getAutomation: () => ({ ...h.flags, sell: true }),
+    getWs: () => ({ readyState: 1 }), harvestOwnAtMaturity: () => h.strike(),
+    armOwnHarvestGuard() {}, armStealWake() {}, scheduleOwnHarvestRetry() {}, log() {},
+    pauseRemainMsNow: () => h.quietRemaining, ownHarvestIsImminent: () => false,
+    __farmSessionBridge: { setOwnHarvestActive(value) { active = value; } },
+    flushOwnPriorityDeferred(options) {
+      assert.equal(active, false);
+      assert.equal(priority.isActive(), false);
+      assert.equal(ctx.ownHarvestStrikeRunning, false);
+      return h.farm.flushOwnPriorityDeferred(options);
+    },
+    ...override,
+  };
+  return vm.runInNewContext(text.slice(from, to + 2) + '\nrunOwnHarvestStrike()', ctx);
+}
+
+test('到点收获与补种结束立即释放出售，不等下一轮巡田，延后施肥仍留在原队列', async () => {
+  const h = harness(); h.quiet(0);
+  await workerStrike(h);
+  assert.deepEqual(h.calls.map(row => row[0]), ['AllLands', 'Harvest', 'AllLands', 'Plant', 'AllLands', 'Sell']);
+  await h.farm.flushOwnPriorityDeferred();
+  assert.equal(h.calls.at(-1)[0], 'Fertilize');
+  assert.equal(h.calls.filter(row => row[0] === 'Sell').length, 1);
+});
+
+test('收获结束仍在静默、上一笔出售未完成、临近成熟或关闭出售时不提前发起新交易', async () => {
+  for (const setup of [
+    h => { h.quiet(30000); return {}; },
+    () => ({ harvestSellRunning: true }),
+    () => ({ ownHarvestIsImminent: () => true }),
+    () => ({ getAutomation: () => ({ farm: true, harvest: true, sell: false }) }),
+    () => ({ getAutomation: () => ({ farm: true, harvest: true, sell: true, friend_steal: true }), stealIsDue: () => true }),
+  ]) {
+    const h = harness(); h.quiet(0);
+    await workerStrike(h, setup(h));
+    assert.equal(h.calls.some(row => row[0] === 'Sell'), false);
+    assert.equal(quietCapsule(h).salePending, true);
+  }
+  const h = harness(); h.quiet(0); h.incomplete(true);
+  await workerStrike(h);
+  assert.equal(h.calls.some(row => row[0] === 'Sell'), false);
 });

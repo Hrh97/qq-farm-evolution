@@ -155,7 +155,14 @@ test('unrelated entries and rare/golden meanings are preserved; reviewed default
   const winterFruits = new Set([46038, 1046038, 46084, 1046084]);
   for (const [id, name] of displayItems)
     assert.deepEqual(items.filter(row => row.id === id), [{ id, name, auto_sell: false }]);
-  const originalItems = items.filter(x => !displayItems.has(x.id) && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
+  // Exact labels, images, types and transaction boundaries are covered by client-item-catalog.
+  const seasonalCatalog = new Set([1050, 300001, 67002, 67003, 67004, 67005]);
+  for (const id of seasonalCatalog) {
+    const rows = items.filter(row => row.id === id);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['auto_sell', 'catalogOnly', 'id', 'image', 'name', 'type']);
+  }
+  const originalItems = items.filter(x => !seasonalCatalog.has(x.id) && !displayItems.has(x.id) && ![22254, 42254, 20040, 7001].includes(x.id) && !selectedFruits.has(x.id) && !rewardAdditions.has(x.id)
     && !goldenFruitAdditions.has(x.id) && !decorationAdditions.has(x.id) && !novemberItems.has(x.id) && !collectionAdditions.has(x.id) && !seedGiftPacks.has(x.id) && !oilTeaItems.has(x.id) && !ranchInventoryItems.has(x.id)
     && !futureCalendarSeeds.has(x.id) && !winterFruits.has(x.id) && !sweetPotatoItems.has(x.id))
     .map(x => x.id !== 210048 ? x : { ...x, evidence: x.evidence.replace(
@@ -198,7 +205,9 @@ test('real planting selects one plot for the confirmed seed and leaves truly unk
     ['../src/services/warehouse', { getBagSeeds: async () => seeds }], ['../src/services/planting-service', null],
     ['../src/utils/network', { getUserState: () => ({ accountId: 'synthetic-footprint', level: 1 }), getWsErrorState: () => null,
       sendMsgAsync: async (_service, method, bytes) => { assert.equal(method, 'Plant'); const row = types.PlantRequest.decode(bytes).items[0]; calls.push({ seed: Number(row.seed_id), ids: row.land_ids.map(Number) });
-        return { body: types.PlantReply.encode({ land: [{ id: 1, land_size: 1 }] }).finish() }; } }],
+        return { body: types.PlantReply.encode({ land: [{
+          id: 1, land_size: 1, plant: { id: config.getPlantBySeedId(Number(row.seed_id)).id },
+        }] }).finish() }; } }],
     ['../src/services/farm-api', { getShopInfo: async () => { throw new Error('unexpected_shop'); }, buyGoods: async () => { throw new Error('unexpected_buy'); }, getSeedShopId: () => 1, removePlant: async () => ({}) }],
     ['../src/services/farm-fertilizer', { runFertilizerByConfig: async () => ({}) }], ['../src/services/analytics', { getPlantRankings: () => [] }],
     ['../src/models/store', { getPlantingStrategy: () => 'bag_priority', getPreferredSeed: () => 0, getBagSeedSkip: () => [], getBagSeedPriority: () => [], getBagSeedFallbackStrategy: () => 'level', getPrioritize2x2Crops: () => true, getPlantOrderRandom: () => false, getPlantDelaySeconds: () => 0 }],

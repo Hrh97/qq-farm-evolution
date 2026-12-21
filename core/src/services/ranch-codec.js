@@ -5,6 +5,7 @@ const social = require('./ranch-social');
 const handbook = require('./ranch-handbook');
 const cans = require('./ranch-task-cans');
 const market = require('./ranch-market');
+const shine = require('./ranch-shine');
 
 // A separate protobuf root keeps scene 2 wire definitions separate from the farm codec.
 // Proto3 scalar defaults are explicit: absent booleans decode as false, int64
@@ -84,6 +85,7 @@ message AnimalDetail {
     int64 expected_produce_exp = 23;
     repeated ItemEntry expected_produce_sells = 24;
     int64 mature_ready_at_ms = 25;
+    int64 shine_cub_item_id = 27;
     AnimalMutationView mutation = 30;
 }
 message AnimalMutationView {
@@ -121,6 +123,7 @@ message PlaceAnimalItem {
     int64 ranch_inst_id = 1;
     int64 animal_id = 2;
     int64 giant_cub_item_id = 3;
+    int64 shine_cub_item_id = 4;
 }
 message PlaceAnimalRequest {
     repeated PlaceAnimalItem items = 1;
@@ -321,6 +324,9 @@ message ItemRanchProduct {
     int32 tier = 4;
     int64 price_rate = 5;
     int64 base_point = 6;
+    OrnamentGlow glow = 7;
+    int32 shine_weight = 8;
+    int64 shine_item = 9;
 }
 message ItemEntry {
     int64 id = 1;
@@ -524,6 +530,7 @@ message BatchClaimTaskRewardReply {
 ${social.SCHEMA}
 ${handbook.SCHEMA}
 ${market.SCHEMA}
+${shine.SCHEMA}
 ${cans.SCHEMA}`;
 const root = protobuf.parse(schema, { keepCase: true }).root;
 root.resolveAll();
@@ -533,6 +540,7 @@ const ROUTES = Object.freeze({
     ...handbook.ROUTES,
     ...cans.ROUTES,
     ...market.ROUTES,
+    ...shine.ROUTES,
     "enterFriend": { service: 'gamepb.visitpb.VisitService', method: 'EnterHomestead', request: 'EnterHomesteadRequest', reply: 'EnterHomesteadReply', writing: false },
     "leaveFriend": { service: 'gamepb.visitpb.VisitService', method: 'LeaveHomestead', request: 'LeaveHomesteadRequest', reply: 'LeaveHomesteadReply', writing: false },
     "friendDetail": { service: 'gamepb.animalpb.AnimalService', method: 'GetRanchDetail', request: 'GetRanchDetailRequest', reply: 'GetRanchDetailReply', writing: false },

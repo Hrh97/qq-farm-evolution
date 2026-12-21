@@ -31,6 +31,14 @@ function registerAdminGameUpdateRoutes(context) {
     ['get', '/api/activity/pet-travel/cards', 'getTravelCards'],
     ['post', '/api/activity/pet-travel/policy', 'setPetTravelPolicy'],
     ['post', '/api/activity/pet-travel/action', 'runPetTravelAction'],
+    // 琼酿换万金（黑布林）活动 2026-12-18 新一期
+    ['get', '/api/activity/qingmei', 'getQingmeiActivity'],
+    ['get', '/api/activity/qingmei/progress', 'getQingmeiProgress'],
+    ['post', '/api/activity/qingmei/policy', 'setQingmeiPolicy'],
+    ['post', '/api/activity/qingmei/daily-seed/claim', 'claimQingmeiDailySeed'],
+    ['post', '/api/activity/qingmei/brew/start', 'startQingmeiBrew'],
+    ['post', '/api/activity/qingmei/brew/continue', 'continueQingmeiBrew'],
+    ['post', '/api/activity/qingmei/brew/settle', 'settleQingmeiBrew'],
   ];
   for (const [verb, url, method] of actions) {
     app[verb](url, async (req, res) => {
@@ -67,7 +75,7 @@ function registerAdminGameUpdateRoutes(context) {
       } catch (error) {
         if (access.rejectChanged(res, stale())) return;
         const detail = travelPanelError(error?.travelCode);
-        if (detail) return res.status(detail.status).json({ ok: false, code: error.travelCode, error: detail.message });
+        if (detail) return res.status(detail.status).json({ ok: false, code: detail.code || error.travelCode, error: detail.message });
         return sendProviderError(res, error);
       } finally {
         // A read started while the write was in progress may still have seen pre-write stock.

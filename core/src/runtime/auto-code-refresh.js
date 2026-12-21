@@ -1,5 +1,6 @@
 const fetch = require('node-fetch');
 const { createScheduler } = require('../services/scheduler');
+const { getTodayKey } = require('../services/stats');
 const wxLoginAdapter = require('../services/wx-login-adapter');
 const { bindingIdentity } = require('./session-registry');
 
@@ -127,7 +128,8 @@ function createAutoCodeRefreshService(deps) {
   const RECOVERY_RESET_WINDOW_MS = 10 * 60_000;
 
   function getRecoveryState(accountId, respectResetWindow = true) {
-    const date = new Date().toISOString().slice(0, 10);
+    // Count actual attempts on the same Beijing calendar day as farm stats.
+    const date = getTodayKey();
     const now = Date.now();
     const current = recoveryState.get(String(accountId));
     // 偶发踢号（间隔 > 窗口）归零只适用于普通离线恢复；kickout 有独立的每日

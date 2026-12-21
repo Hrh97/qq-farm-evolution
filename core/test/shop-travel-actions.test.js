@@ -365,3 +365,46 @@ test('互动道具和普通稀有货架按账号、入口与连接复用读取�
   permitted = true;
   assert.equal((await request(friend)).data.data?.view, 'saved', 'local revocation must not poison the shared read');
 });
+
+test('同时开启领奖和看家时在首选归家后两秒检查，不沿用仅领奖的半小时', async () => {
+  let now = 1797057000000;
+  const attempts = [];
+  const travel = { tick: async () => {
+    attempts.push(now);
+    return { policy: { rotateGuard: true, guardPriority: [90031], autoRewards: true },
+      travel: { stage: 'traveling', end: now / 1000 + 45, now: now / 1000, dogs: [] } };
+  } };
+  const loop = createShopTravelActions({ tick: async () => null }, travel, () => {}, () => now);
+  now += 2000;
+  await loop.tick(() => true);
+  assert.equal(loop.nextAt(), now + 47000);
+  now += 46999;
+  await loop.tick(() => true);
+  assert.equal(attempts.length, 1);
+  now += 1;
+  await loop.tick(() => true);
+  assert.equal(attempts.length, 2);
+});
+
+test('守卫时间与缓存的行程使用同一时钟，连续刷新不延长保护或重复扣秒', async () => {
+  const h = travelReader();
+  const first = { now: 1000, guard: { current: 90031, seconds: 13, known: true }, dogs: [] };
+  h.load = () => ({ travel: first });
+  assert.equal((await h.panel()).travel.guard.seconds, 13);
+  for (const s of [1, 9, 9, 12, 13, 14]) {
+    h.now = (1000 + s) * 1000;
+    const { travel } = await h.panel();
+    assert.equal(travel.now, 1000 + s);
+    assert.equal(travel.guard.seconds, Math.max(0, 13 - s));
+    if (s < 13) assert.equal(travel.now + travel.guard.seconds, 1013);
+  }
+  assert.equal(first.guard.seconds, 13);
+  assert.equal(h.calls.length, 1);
+  for (const guard of [{ current: 0, known: true, seconds: 10 }, { known: false, seconds: null }]) {
+    h.socket = {};
+    h.load = () => ({ travel: { now: h.now / 1000, guard } });
+    await h.panel();
+    h.now += 8000;
+    assert.deepEqual((await h.panel()).travel.guard, guard);
+  }
+});

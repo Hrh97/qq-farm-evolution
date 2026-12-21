@@ -34,7 +34,7 @@ function panel() {
   };
 }
 
-function mount(t, api) {
+function mount(t, api, showRoster = false) {
   const account = vue.ref('one');
   const root = makeNode('root');
   // Render actual controls and dialogs. Only the CSS transition needs a browser.
@@ -43,7 +43,7 @@ function mount(t, api) {
     if (spec === 'vue') return runtime;
     if (spec === '@/api') return { __esModule: true, default: api.instance };
   });
-  render(vue.h({ setup: () => () => vue.h(Parent, { key: account.value, accountId: account.value }) }), root);
+  render(vue.h({ setup: () => () => vue.h(Parent, { key: account.value, accountId: account.value, showRoster }) }), root);
   t.after(() => render(null, root));
   async function press(label) {
     const target = button(root, label);
@@ -54,6 +54,78 @@ function mount(t, api) {
   }
   return { root, account, press };
 }
+
+function journalResponseError(code) {
+  const { message, status } = require('../src/services/operation-error-meta').travelPanelError(code);
+  return Object.assign(new Error('Request failed'), { response: { status, data: { ok: false, code, error: message } } });
+}
+
+test('journal read and write refusals render a diagnostic and allow recovery through the existing read', async t => {
+  const api = apiMock();
+  const unreadable = journalResponseError('FEATURE_JOURNAL_UNREADABLE');
+  const invalid = journalResponseError('FEATURE_JOURNAL_INVALID');
+  api.setGet(async () => { throw unreadable; });
+  const { root, press } = mount(t, api);
+  const alert = () => findAll(root, node => node.props.role === 'alert').map(textOf).join('');
+  await flush();
+  assert.match(alert(), /保留原记录.*版本.*FEATURE_JOURNAL_UNREADABLE/);
+  assert.equal(button(root, '领取免费档'), undefined);
+  assert.equal(api.calls.get.length, 1);
+  assert.deepEqual(api.calls.post, []);
+
+  api.setGet(() => response(panel()));
+  await press('刷新行程');
+  assert.equal(alert(), '');
+  api.setPost(async () => { throw invalid; });
+  await press('领取免费档');
+  assert.match(alert(), /保留原记录.*版本.*FEATURE_JOURNAL_INVALID/);
+  assert.equal(button(root, '领取免费档')?.props.disabled ?? true, true);
+  assert.equal(api.calls.get.length, 2);
+  assert.equal(api.calls.post.length, 1);
+  await press('刷新行程');
+  assert.equal(alert(), '');
+  assert.equal(button(root, '领取免费档').props.disabled, false);
+  assert.equal(api.calls.get.length, 3);
+  assert.equal(api.calls.post.length, 1);
+});
+
+test('旧设置无法还原时说明原件和用量已保留，可直接核对设置，提示不会代用户重新授权', async t => {
+  const api = apiMock();
+  api.setGet(() => response({ ...panel(), policyRecovered: true }));
+  const { root, press } = mount(t, api);
+  await flush();
+  assert.match(textOf(root), /游历记录已恢复，托管已暂停/);
+  assert.match(textOf(root), /已备份原记录，保留已有订单和今日用量/);
+  await press('核对托管设置');
+  assert.equal(button(root, '托管设置').props['aria-pressed'], true);
+  assert.equal(api.calls.get.length, 1);
+  assert.equal(api.calls.post.length, 0);
+  api.setGet(() => response(panel()));
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /游历记录已恢复/);
+});
+
+test('late journal diagnostics are ignored after switching account or unmounting travel', async t => {
+  const api = apiMock();
+  const read = deferred();
+  const submit = deferred();
+  api.setGet((_url, config) => config.headers['x-account-id'] === 'one' ? read.promise : response(panel()));
+  api.setPost(() => submit.promise);
+  const { root, account, press } = mount(t, api);
+  await flush();
+  account.value = 'two';
+  await flush();
+  read.reject(journalResponseError('FEATURE_JOURNAL_UNREADABLE'));
+  await flush();
+  assert.doesNotMatch(textOf(root), /FEATURE_JOURNAL/);
+  await press('领取免费档');
+  render(null, root);
+  submit.reject(journalResponseError('FEATURE_JOURNAL_INVALID'));
+  await flush();
+  assert.equal(textOf(root), '');
+  assert.deepEqual(api.calls.get.map(call => call.accountId), ['one', 'two']);
+  assert.deepEqual(api.calls.post.map(call => call.accountId), ['two']);
+});
 
 test('a free claim renders actual tiers, sends only a stamp and action, and prevents duplicate submissions', async t => {
   const api = apiMock();
@@ -215,6 +287,89 @@ test('smart spending needs confirmation and free-only settings survive refresh w
   assert.equal(api.calls.post.at(-1).body.revision, 'second');
   assert.equal(api.calls.post.at(-1).body.policy.smart, true);
   assert.equal(api.calls.post.at(-1).body.acceptGold, false);
+});
+
+test('mounted travel settings edit inventory order and gold choices locally, confirm once and reload by account', async t => {
+  const api = apiMock();
+  const one = panel();
+  Object.assign(one.policy, { dailyGold: 12000, foodPriority: [8010011], buyFoodIds: [] });
+  Object.assign(one.travel.foods[0], { goldSupply: true });
+  one.travel.foods.push(
+    { id: 8010021, name: '红薯干', count: 0, unlocked: true, goldSupply: true },
+    { id: 8010014, name: '麻婆豆腐', count: 2, unlocked: false, goldSupply: false },
+  );
+  const two = structuredClone(one);
+  two.policy.foodPriority = [8010021];
+  two.policy.buyFoodIds = [8010011];
+  two.revision = 'account-two';
+  api.setGet((_url, config) => response(structuredClone(config.headers['x-account-id'] === 'one' ? one : two)));
+  api.setPost((_url, body) => {
+    one.policy = JSON.parse(JSON.stringify(body.policy));
+    one.revision = 'saved';
+    return response({ policy: one.policy, revision: one.revision, spent: 0 });
+  });
+  const { root, account, press } = mount(t, api);
+  const byLabel = label => findAll(root, node => node.props?.['aria-label'] === label)[0];
+  const addFood = async id => {
+    const select = byLabel('添加库存优先食物');
+    assert.ok(select, 'mounted stock priority selector');
+    select.props.onChange({ target: { value: String(id) } });
+    await flush();
+  };
+  const pressLabel = async label => {
+    const control = byLabel(label);
+    assert.ok(control && !control.props.disabled, label);
+    click(control);
+    await flush();
+  };
+  await flush();
+  await press('开启智能托管');
+  assert.match(textOf(root), /12,000.*空名单.*仅用现有库存/);
+  await press('取消');
+  await press('托管设置');
+  const toggle = findAll(root, node => node.tag === 'label' && textOf(node).includes('智能托管游历'))[0];
+  findAll(toggle, node => node.tag === 'input')[0].props['onUpdate:modelValue'](true);
+  await flush();
+  await addFood(8010021);
+  await addFood(8010014);
+  await pressLabel('上移麻婆豆腐');
+  await pressLabel('下移宠物香肠');
+  await pressLabel('移除宠物香肠');
+  assert.match(textOf(root), /麻婆豆腐 · 未解锁/);
+  assert.match(textOf(root), /红薯干 · 缺货/);
+  assert.equal(byLabel('补购麻婆豆腐'), undefined);
+  assert.equal(byLabel('补购红薯干').props.checked, false);
+  byLabel('补购红薯干').props.onChange();
+  await flush();
+  await press('保存游历设置');
+  assert.match(textOf(root), /麻婆豆腐 → 红薯干.*12,000.*允许补购：红薯干/);
+  await press('取消');
+  assert.deepEqual(api.calls.post, []);
+  await press('保存游历设置');
+  const confirm = button(root, '确定');
+  click(confirm);
+  click(confirm);
+  await flush();
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(api.calls.post[0].accountId, 'one');
+  assert.equal(api.calls.post[0].body.revision, 'first');
+  assert.equal(api.calls.post[0].body.acceptGold, true);
+  assert.deepEqual(api.calls.post[0].body.policy.foodPriority, [8010014, 8010021]);
+  assert.deepEqual(api.calls.post[0].body.policy.buyFoodIds, [8010021]);
+  await press('行程与行囊');
+  await press('托管设置');
+  assert.equal(byLabel('补购红薯干').props.checked, true);
+  assert.match(textOf(root), /1\. 麻婆豆腐/);
+  await press('刷新行程');
+  await press('仅用库存');
+  await press('保存游历设置');
+  assert.match(textOf(root), /空名单.*仅用现有库存/);
+  account.value = 'two';
+  await flush();
+  assert.equal(button(root, '确定'), undefined);
+  await press('开启智能托管');
+  assert.match(textOf(root), /库存优先级：红薯干.*允许补购：宠物香肠/);
+  assert.equal(api.calls.post.length, 1);
 });
 
 test('a user choice of no toy survives refresh and is respected by departure confirmation', async t => {
@@ -550,5 +705,300 @@ test('diary receipts move from the unmatched list to their trip once across pagi
   account.value = 'two';
   await flush();
   assert.doesNotMatch(textOf(root), /来信领奖|日记内容不完整/);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('面板可设置同游等待、静默个人行程，确认前没有请求，状态显示剩余时间', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.smart = data.policy.autoClaim = data.policy.autoDepart = true;
+  data.travel.stage = 'home';
+  data.travel.canStart = true;
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, request) => {
+    data.policy = JSON.parse(JSON.stringify(request.policy));
+    data.revision = 'next';
+    data.travel.invitationWait = { until: data.travel.now + 180, next: data.travel.now + 60 };
+    return response({ policy: request.policy, revision: 'next', spent: 0 });
+  });
+  const { root, press } = mount(t, api);
+  const on = async label => {
+    const wrap = findAll(root, node => node.tag === 'label' && textOf(node).includes(label))[0];
+    const input = findAll(wrap, node => node.tag === 'input')[0];
+    input.props['onUpdate:modelValue'](true);
+    await flush();
+  };
+  await flush();
+  await press('托管设置');
+  await on('优先接受同游邀请');
+  assert.equal(button(root, '5 分钟').props['aria-pressed'], true);
+  await press('3 分钟');
+  assert.equal(button(root, '3 分钟').props['aria-pressed'], true);
+  await on('静默时段继续个人游历');
+  await press('保存游历设置');
+  assert.match(textOf(root), /出发前最多等 3 分钟/);
+  assert.match(textOf(root), /不互动、不换岗、不补购/);
+  assert.equal(api.calls.post.length, 0);
+  await press('确定');
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(data.policy.quietTravel, true);
+  assert.equal(data.policy.joinWaitMinutes, 3);
+  assert.match(textOf(root), /等待同游.*还剩/s);
+  data.travel.dailyQuiet = true;
+  await press('刷新行程');
+  assert.match(textOf(root), /静默时段不检查好友邀请/);
+  assert.equal(api.calls.post.length, 1);
+});
+
+test('旧金币记录不平时明确今日只用库存，隐藏有矛盾的支出和余量，次日恢复', async t => {
+  const api = apiMock();
+  const data = panel();
+  Object.assign(data, { goldDay: '2026-12-12', spent: 70000, confirmedGold: 70000, goldLocked: true });
+  data.policy.smart = true;
+  data.travel.canBuy = false;
+  api.setGet(() => response(structuredClone(data)));
+  const { root, press } = mount(t, api);
+  await flush();
+  await press('托管设置');
+  assert.match(textOf(root), /旧金币记录已备份/);
+  assert.match(textOf(root), /北京时间.*零点/);
+  assert.doesNotMatch(textOf(root), /70,000|今日自动补给剩余|正在核对行囊或上一笔操作/);
+  data.goldDay = '2026-12-13';
+  data.goldLocked = false;
+  data.spent = data.confirmedGold = 0;
+  data.travel.canBuy = true;
+  await press('刷新行程');
+  assert.doesNotMatch(textOf(root), /旧金币记录已备份/);
+  assert.match(textOf(root), /已占用 0 金币/);
+});
+
+test('看家排序单独启用和确认，支持休息宠物、移动、删除、清空并保留出游优先级', async t => {
+  const api = apiMock();
+  const data = panel();
+  data.policy.dogPriority = [1];
+  data.travel.dogs.push({ id: 2, name: '比熊犬', state: 'rest' });
+  data.travel.guard = { known: true, current: 1, seconds: 8000, available: [2] };
+  data.travel.dogs[0].state = 'guard';
+  api.setGet(() => response(structuredClone(data)));
+  api.setPost((_url, body) => {
+    data.policy = JSON.parse(JSON.stringify(body.policy));
+    data.revision += 'x';
+    return response(structuredClone(data));
+  });
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('安排看家');
+  assert.match(textOf(root), /安排比熊犬看家/);
+  await press('取消');
+  await press('托管设置');
+  assert.match(textOf(root), /看家优先级/);
+  await press('看家选牧羊犬 · 守卫中');
+  await press('看家选比熊犬 · 休息中');
+  await press('提前');
+  await press('刷新行程');
+  assert.match(textOf(root), /首选.*比熊犬.*备选 1.*牧羊犬/s);
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  assert.match(textOf(root), /看家顺序.*比熊犬.*牧羊犬/s);
+  await press('确定');
+  const p = api.calls.post[0].body.policy;
+  assert.deepEqual(p.guardPriority, [2, 1]);
+  assert.deepEqual(p.dogPriority, [1]);
+  assert.equal(p.rotateGuard, true);
+  assert.equal(p.autoDepart, false);
+  assert.equal(p.smart, false);
+  await press('取消看家优先');
+  assert.match(textOf(root), /首选.*牧羊犬/s);
+  await press('清除看家排序');
+  await press('保存游历设置');
+  if (button(root, '确定')) await press('确定');
+  assert.deepEqual(api.calls.post.at(-1).body.policy.guardPriority, []);
+  assert.deepEqual(api.calls.post.at(-1).body.policy.dogPriority, [1]);
+});
+
+function panelClock(t) {
+  const previous = global.document;
+  global.document = { visibilityState: 'visible', activeElement: null };
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1797057000000 });
+  t.after(() => {
+    if (previous === undefined) delete global.document;
+    else global.document = previous;
+  });
+  return async ms => { t.mock.timers.tick(ms); await flush(); };
+}
+
+test('看家保存后仅收到临时说明会等缓存过期再复读，成功后停止，设置只写一次', async t => {
+  const advance = panelClock(t);
+  const api = apiMock(), p = panel();
+  p.travel.dogs.push({ id: 2, name: '比熊犬', state: 'rest' });
+  p.travel.guard = { known: true, current: 1, seconds: 8200, available: [2] };
+  p.travel.dogs[0].state = 'guard';
+  api.setGet(() => response(structuredClone(p)));
+  api.setPost((_url, body) => {
+    p.policy = JSON.parse(JSON.stringify(body.policy));
+    p.revision = 'saved';
+    api.setGet(() => response({ ...p, notice: '暂时无法读取行程，稍后自动重查。', travel: undefined }));
+    return response({ policy: p.policy, revision: p.revision });
+  });
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('托管设置');
+  await press('看家选比熊犬 · 休息中');
+  await press('保存游历设置');
+  await press('确定');
+  assert.match(textOf(root), /暂时无法读取行程/);
+  assert.equal(api.calls.post.length, 1);
+  assert.equal(api.calls.get.length, 2);
+  await advance(19000);
+  assert.equal(api.calls.get.length, 2);
+  global.document.visibilityState = 'hidden';
+  await advance(30000);
+  assert.equal(api.calls.get.length, 2);
+  global.document.visibilityState = 'visible';
+  await advance(1000);
+  assert.equal(api.calls.get.length, 3);
+  p.travel.guard = { known: true, current: 2, seconds: 8100, available: [1] };
+  p.travel.dogs[1].state = 'guard';
+  p.travel.dogs[0].state = 'idle';
+  api.setGet(() => response(structuredClone(p)));
+  await advance(59000);
+  assert.equal(api.calls.get.length, 3);
+  await advance(1000);
+  assert.equal(api.calls.get.length, 4);
+  assert.doesNotMatch(textOf(root), /暂时无法读取行程/);
+  assert.match(textOf(root), /当前看家\s*比熊犬/);
+  await advance(420000);
+  assert.equal(api.calls.get.length, 4);
+  assert.equal(api.calls.post.length, 1);
+});
+
+test('换岗方案只在可见、草稿未变、没有确认对话框时核对，首选到岗后不再刷新', async t => {
+  const advance = panelClock(t);
+  const api = apiMock(), p = panel();
+  Object.assign(p.policy, { rotateGuard: true, guardPriority: [2] });
+  p.travel.dogs.push({ id: 2, name: '比熊犬', state: 'rest' });
+  p.travel.dogs[0].state = 'guard';
+  p.travel.guard = { known: true, current: 1, seconds: 8500, available: [2] };
+  p.travel.plan = { action: 'guard', dogId: 2, reason: '换岗' };
+  api.setGet(() => response(structuredClone(p)));
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('托管设置');
+  await press('看家选牧羊犬 · 守卫中');
+  await advance(22000);
+  assert.equal(api.calls.get.length, 1);
+  assert.match(textOf(root), /备选 1.*牧羊犬/s);
+  await press('取消看家优先');
+  await press('清除看家排序');
+  await press('看家选比熊犬 · 休息中');
+  await press('保存游历设置');
+  await advance(25000);
+  assert.equal(api.calls.get.length, 1);
+  p.travel.plan = { reason: '已在岗' };
+  p.travel.guard = { known: true, current: 2, seconds: 8450, available: [1] };
+  p.travel.dogs[1].state = 'guard'; p.travel.dogs[0].state = 'idle';
+  await press('取消');
+  await advance(1000);
+  assert.equal(api.calls.get.length, 2);
+  assert.match(textOf(root), /当前看家\s*比熊犬/);
+  await advance(130000);
+  assert.equal(api.calls.get.length, 2);
+  assert.deepEqual(api.calls.post, []);
+});
+
+test('未开放游历、旧记录诊断和静默等待都不触发换岗快速读取', async t => {
+  const advance = panelClock(t);
+  const api = apiMock(), p = panel();
+  api.setGet(() => response({ ...p, unavailable: true, notice: '未开放', travel: undefined }));
+  const { press } = mount(t, api, true);
+  await flush();
+  await advance(88000);
+  assert.equal(api.calls.get.length, 1);
+  api.setGet(async () => { throw journalResponseError('FEATURE_JOURNAL_INVALID'); });
+  await press('刷新行程');
+  await advance(88000);
+  assert.equal(api.calls.get.length, 2);
+  p.travel.dailyQuiet = true;
+  p.policy.rotateGuard = true;
+  p.travel.plan = { action: 'guard', dogId: 2, reason: '换岗' };
+  api.setGet(() => response(p));
+  await press('刷新行程');
+  await advance(88000);
+  assert.equal(api.calls.get.length, 3);
+  assert.equal(api.calls.post.length, 0);
+});
+
+test('换岗核对中的按钮保持禁用，即使诊断文字改变也不会重新提交', async t => {
+  const advance = panelClock(t);
+  const api = apiMock(), p = panel();
+  Object.assign(p.travel, { guard: { current: 0, known: true, seconds: 1200, available: [1] },
+    guardChanging: true, reviews: ['正在读取最新保护时长'] });
+  api.setGet(() => response(structuredClone(p)));
+  const { root } = mount(t, api, true);
+  await flush();
+  const switchGuard = button(root, '安排看家');
+  assert.equal(switchGuard.props.disabled, true);
+  click(switchGuard); await flush();
+  assert.doesNotMatch(textOf(root), /安排牧羊犬看家/);
+  p.travel.guard.current = 1;
+  p.travel.guard.available = [];
+  p.travel.guardChanging = false;
+  p.travel.reviews = [];
+  p.travel.dogs[0].state = 'guard';
+  await advance(20000);
+  assert.equal(api.calls.get.length, 2);
+  assert.equal(button(root, '安排看家'), undefined);
+  assert.deepEqual(api.calls.post, []);
+});
+
+test('看家可只用一只有加成的犬，出游优先单独提示空岗，取消不改权限', async t => {
+  const api = apiMock(), p = panel();
+  p.travel.dogs.push({ id: 90031, name: '比熊犬', state: 'rest' });
+  p.policy.dogPriority = [90031];
+  api.setGet(() => response(structuredClone(p)));
+  api.setPost((_url, body) => {
+    p.policy = JSON.parse(JSON.stringify(body.policy)); p.revision += 'x';
+    return response(structuredClone(p));
+  });
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('托管设置');
+  await press('只选加成宠物');
+  assert.match(textOf(root), /首选.*比熊犬.*比熊润田/s);
+  assert.equal(button(root, '看家优先').props['aria-pressed'], true);
+  await press('出游优先');
+  assert.equal(button(root, '出游优先').props['aria-pressed'], true);
+  await press('保存游历设置');
+  assert.match(textOf(root), /看家顺序为比熊犬。出游优先。.*整趟无人看家/s);
+  await press('取消');
+  assert.equal(api.calls.post.length, 0);
+  await press('保存游历设置');
+  await press('确定');
+  const saved = api.calls.post[0].body;
+  assert.equal(saved.acceptGuardGap, true);
+  assert.equal(saved.policy.travelFirst, true);
+  assert.deepEqual(saved.policy.guardPriority, [90031]);
+  assert.deepEqual(saved.policy.dogPriority, [90031]);
+  assert.equal(saved.policy.autoDepart, false);
+  await press('清除看家排序');
+  assert.equal(button(root, '出游优先'), undefined);
+  await press('保存游历设置');
+  await press('确定');
+  assert.equal(api.calls.post[1].body.acceptGuardGap, undefined);
+  assert.equal(api.calls.post[1].body.policy.travelFirst, undefined);
+  assert.deepEqual(api.calls.post[1].body.policy.guardPriority, []);
+});
+
+test('洛克护主犬和比熊可一起排序，加成选择不带入未拥有或普通宠物', async t => {
+  const api = apiMock(), p = panel();
+  p.travel.dogs.push({ id: 90021, name: '护主犬', state: 'away' }, { id: 90031, name: '比熊犬', state: 'idle' });
+  api.setGet(() => response(p));
+  const { root, press } = mount(t, api, true);
+  await flush();
+  await press('托管设置');
+  await press('只选加成宠物');
+  assert.match(textOf(root), /首选.*比熊犬.*备选 1.*护主犬.*洛克联动/s);
+  await press('提前');
+  assert.match(textOf(root), /首选.*护主犬.*备选 1.*比熊犬/s);
   assert.equal(api.calls.post.length, 0);
 });

@@ -4,13 +4,16 @@ const { createRareShop } = require('./rare-seed-shop');
 const { createPetTravel } = require('./pet-travel');
 const { createActivityReadCache } = require('../controllers/activity-read-cache');
 const { active } = require('./pet-travel-access');
+const timing = require('./pet-travel-timing');
 const { cardById } = require('./pet-travel-guide');
 const { quantity, uint } = require('./pet-travel-season');
 const { ownership } = require('./manual-commerce');
+const { isFeatureJournalReadError } = require('./operation-error-meta');
 
 function delayFor(kind, result) {
   if (!result) return Infinity;
   if (result.retryEvents) return 60_000;
+  if (result.travel?.guardDispatch && !result.travel.guardChanging) return 5000;
   if (result.attempted && !result.failed && !result.travel?.reviews?.length) return 5000;
   if (result.attempted || result.changed || result.travel?.pendingTrip
     || result.shop?.slots?.some(slot => slot.outcome === 'reserved')) return 30_000;
@@ -24,8 +27,13 @@ function delayFor(kind, result) {
   const due = travel.progress?.nextRewardAt;
   const rewardDelay = (result.policy.autoRewards || result.policy.smart) && Number.isSafeInteger(due)
     ? Math.max(5000, (due - travel.now) * 1000) : Infinity;
-  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart && !result.policy.autoClaim && !result.policy.autoDepart)
+  if (result.policy.autoRewards && !active(result.policy) && !result.policy.smart
+    && !result.policy.autoClaim && !result.policy.autoDepart && !result.policy.rotateGuard)
     return travel.progress?.bookReady || travel.progress?.passReady ? 5000 : Math.min(1800000, rewardDelay);
+  if (travel.invitationWait && !['initial', 'letter', 'settle', 'pass', 'album', 'guard'].includes(travel.plan?.action)) {
+    const check = Math.min(travel.invitationWait.next, travel.invitationWait.until, travel.checkAt || Infinity);
+    return Math.min(60000, rewardDelay, Math.max(5000, (check - travel.now) * 1000));
+  }
   if (result.policy.smart && travel.plan?.action) return 5000;
   if (travel.stage === 'returning' || (result.policy.autoClaim && (travel.canSettle || travel.canClaim)))
     return Math.min(60_000, rewardDelay);
@@ -41,16 +49,17 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
   // Inactive features then have no deadline and produce no network traffic.
   const next = { rare: now() + 2000, travel: now() + 2000 };
   const nextAt = () => Math.min(next.rare, next.travel);
+  let quietAt = next.travel;
+  const nextQuietAt = () => quietAt;
   const warned = {};
   let reads;
   async function readTravel(method, loader, historical = false) {
     const owner = getOwner();
     if (!reads || reads.owner.key !== owner.key || reads.owner.account !== owner.account
       || reads.owner.connection !== owner.connection || !reads.owner.valid()) {
-      // A busy local mutex never sent a read. It should not poison a fresh
-      // panel for the rest of the upstream cooldown.
+      // Local mutex and journal failures occur before the upstream read.
       reads = { owner, cache: createActivityReadCache({
-        ttlMs: 15000, now, cacheFailure: error => error?.code !== 'COMMERCE_BUSY',
+        ttlMs: 15000, now, cacheFailure: error => error?.code !== 'COMMERCE_BUSY' && !isFeatureJournalReadError(error),
       }) };
     }
     const slot = reads;
@@ -78,8 +87,13 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
     check();
     const { result, at } = snapshot.value;
     if (!snapshot.upstreamCached || !result.travel) return result;
-    const clock = result.travel.now + Math.max(0, Math.floor((now() - at) / 1000));
+    const elapsed = Math.max(0, Math.floor((now() - at) / 1000));
+    const clock = result.travel.now + elapsed;
     const trip = { ...result.travel, now: clock };
+    // A cached panel advances the reference time. Age an active sentry's
+    // remaining protection by the same amount, without mutating the snapshot.
+    if (trip.guard?.known && trip.guard.current > 0 && Number.isSafeInteger(trip.guard.seconds))
+      trip.guard = { ...trip.guard, seconds: Math.max(0, trip.guard.seconds - elapsed) };
     const season = trip.progress?.pass;
     if (season?.ends && clock >= season.ends - 30) {
       trip.progress = { ...trip.progress, passReady: 0, pass: { ...season, status: clock >= season.ends ? 'ended' : 'ending' } };
@@ -115,10 +129,36 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
         try {
           const value = await (configure ? travel.configure(request) : travel.action(request));
           next.travel = now() + (configure ? 1000 : 30_000);
+          quietAt = next.travel;
           return value;
         } finally { reads = null; }
       }
       default: throw new Error('未知的游戏操作');
+    }
+  }
+
+  async function tickQuiet(current) {
+    if (now() < quietAt) return;
+    if (!current()) {
+      quietAt = now() + 5000;
+      return;
+    }
+    quietAt = now() + 30000;
+    try {
+      const result = await travel.tick(current, { quietTrip: true });
+      if (result) reads = null;
+      if (!current()) return;
+      quietAt = now() + timing.quietDelay(result);
+      if (result?.message) log('宠物游历', result.message,
+        { module: 'activity', event: 'pet_travel', result: result.failed ? 'paused' : 'updated' });
+    } catch (error) {
+      if (!current() || ['COMMERCE_BUSY', 'COMMERCE_OWNER'].includes(error.code)) return;
+      quietAt = now() + 180000;
+      if (!warned.travel || now() - warned.travel >= 1800000) {
+        warned.travel = now();
+        log('宠物游历', '宠物游历检查暂缓，请检查连接和操作记录',
+          { module: 'activity', event: 'pet_travel', result: 'paused' });
+      }
     }
   }
 
@@ -156,13 +196,15 @@ function createShopTravelActions(rare, travel, log, now = Date.now, getOwner = o
       }
     }
   }
-  return { invoke, tick, nextAt };
+  return { invoke, tick, nextAt, tickQuiet, nextQuietAt };
 }
 
 const actions = createShopTravelActions(createRareShop(), createPetTravel(), (...args) => require('../utils/utils').log(...args));
 const { wrapBusinessFunction } = require('./business-state');
 module.exports = {
   nextAt: actions.nextAt,
+  nextQuietAt: actions.nextQuietAt,
+  tickQuiet: wrapBusinessFunction('shop-travel:quiet', actions.tickQuiet),
   invoke: wrapBusinessFunction('shop-travel:panel', actions.invoke),
   tick: wrapBusinessFunction('shop-travel:automation', actions.tick),
   createShopTravelActions,

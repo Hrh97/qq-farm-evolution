@@ -40,14 +40,22 @@ let sequence = 0;
 // Supersede pending reads as well as cached values. A balance can return to its
 // previous value between status frames, so comparing the two numbers is not enough.
 function invalidateWalletNotify(event) {
-  if (!sequence || !event?.type?.includes('ItemNotify')) return;
+  if (!event?.type?.includes('ItemNotify')) return;
   try {
     const { types } = require('../utils/proto');
-    for (const change of types.ItemNotify.decode(event.body).items || []) {
+    const changes = types.ItemNotify.decode(event.body).items || [];
+    for (const change of changes) {
       const id = Number(change.item?.id);
+      if (id === 1004) {
+        // Retire a read started before this change, even if the numbers match.
+        querying = null;
+        lastCheck = null;
+        premium = null;
+      }
       if (id === 1004 || id === 1005)
         observations.set(id === 1004 ? 'diamond' : 'goldBean', { serial: ++sequence, amount: '' });
     }
+    return changes;
   } catch { /* The host owns decoding and applying notifications to the wallet. */ }
 }
 function walletOrigin(network) {
@@ -69,7 +77,77 @@ function observedAmount(key) {
   return '';
 }
 const observedGoldBean = () => observedAmount('goldBean');
-const observedDiamond = () => observedAmount('diamond');
+// The mall wallet is independent of inventory item 1004. Ordinary bag reads
+// may omit that item entirely. These observations never authorize spending.
+let premium;
+let querying;
+let lastCheck;
+const CHECK_INTERVAL = 60000;
+const BACKGROUND_INTERVAL = 15 * CHECK_INTERVAL;
+function validBalance(info) {
+  // A proto3 scalar is omitted when its value is zero. Only a decoded
+  // wallet message supplies that default. A missing wallet is still unknown.
+  if (!info) return '';
+  const n = require('./item-amounts').decimalOf(info.balance);
+  return n && Number.isSafeInteger(Number(n)) ? n : '';
+}
+function diamondDisplay() {
+  if (premium && sameWallet(premium.origin, walletOrigin(require('../utils/network'))))
+    return { amount: premium.amount, source: premium.source, matched: premium.matched, implicit: premium.implicit };
+  const amount = observedAmount('diamond');
+  return { amount, source: amount ? 'bag' : '', matched: false, implicit: false };
+}
+const observedDiamond = () => diamondDisplay().amount;
+function recordDiamond(event) {
+  if (event?.type !== 'gamepb.paypb.RechargeInfoNotify') return;
+  try {
+    const { types } = require('../utils/proto');
+    const info = types.RechargeInfoNotify.decode(event.body).info;
+    const value = validBalance(info);
+    const origin = walletOrigin(require('../utils/network'));
+    if (value === '' || !sameWallet(origin, origin)) return;
+    const now = Date.now();
+    const matched = premium?.source === 'mall' && sameWallet(origin, premium.origin) && premium.amount === value
+      && now >= premium.at && now - premium.at <= 5000;
+    premium = { origin, amount: value, source: 'notice', matched, implicit: !Object.hasOwn(info, 'balance') };
+    if (querying && sameWallet(origin, querying.origin)) querying.notice = premium;
+    querying = null;
+    lastCheck = { origin, at: now };
+  } catch { /* A malformed update is not evidence of a zero balance. */ }
+}
+async function refreshDiamond({ background = false } = {}) {
+  try {
+    const network = require('../utils/network');
+    const origin = walletOrigin(network);
+    if (!sameWallet(origin, origin) || network.isConnected?.() === false) return '';
+    if (querying && sameWallet(origin, querying.origin)) return querying.promise;
+    const now = Date.now();
+    const interval = background ? BACKGROUND_INTERVAL : CHECK_INTERVAL;
+    if (lastCheck && sameWallet(origin, lastCheck.origin) && now >= lastCheck.at && now - lastCheck.at < interval)
+      return premium && sameWallet(premium.origin, origin) ? premium.amount : observedAmount('diamond');
+    lastCheck = { origin, at: now };
+    const ticket = { origin };
+    querying = ticket;
+    ticket.promise = (async () => {
+      const { types } = require('../utils/proto');
+      const bytes = types.GetRechargeInfoRequest.encode({ source: 'MallUI' }).finish();
+      const { body } = await wrapSend(network.sendMsgAsync)('gamepb.paypb.PayService', 'GetRechargeInfo', bytes, 5000);
+      if (!sameWallet(origin, walletOrigin(network))) return '';
+      const rows = types.GetRechargeInfoReply.decode(body).recharge_infos;
+      const amount = rows.length === 1 ? validBalance(rows[0]) : '';
+      if (ticket !== querying) {
+        // The notice owns the displayed amount even if an older read arrives
+        // later. A matching reply can only corroborate that exact notice.
+        if (ticket.notice && ticket.notice === premium && premium.amount === amount) premium.matched = true;
+        return '';
+      }
+      if (amount !== '') premium = { origin, amount, source: 'mall', at: Date.now(),
+        matched: false, implicit: !Object.hasOwn(rows[0], 'balance') };
+      return amount;
+    })().catch(() => '').finally(() => { if (ticket === querying) querying = null; });
+    return await ticket.promise;
+  } catch { return ''; }
+}
 function walletAmount(reply, id) {
   const rows = getBagItems(reply).filter(row => Number(row?.id) === id);
   if (rows.length !== 1 || !Object.hasOwn(rows[0], 'count')) return '';
@@ -102,4 +180,4 @@ async function getBag(timeout) {
 const tracked = globalThis.process?.env?.FARM_SESSION_BUSINESS === '1'
   ? require('./business-state').wrapBusinessFunction('services/warehouse.js:getBag', getBag) : getBag;
 
-module.exports = { getBag: tracked, getBagItems, beanAmount, observedGoldBean, observedDiamond, invalidateWalletNotify, inspectBagItemShows, bagShowStates };
+module.exports = { getBag: tracked, getBagItems, beanAmount, observedGoldBean, observedDiamond, diamondDisplay, refreshDiamond, recordDiamond, invalidateWalletNotify, inspectBagItemShows, bagShowStates };

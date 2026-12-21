@@ -23,7 +23,9 @@ const { types } = require('../utils/proto');
 const { log, toNum } = require('../utils/utils');
 const { getItemById } = require('../config/gameConfig');
 const { summarizeRewards } = require('./item-amounts');
+const { classifyWriteFailure } = require('./operation-error-meta');
 const fs = require('node:fs');
+const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { getDataFile } = require('../config/runtime-paths');
 
@@ -50,24 +52,73 @@ function readAttempt() {
     const value = JSON.parse(fs.readFileSync(attemptFile(), 'utf8'));
     if (value?.version !== 1 || !/^\d{4}-\d{2}-\d{2}$/.test(value.date || '')
       || !['ReportShare', 'ClaimShareReward'].includes(value.stage)
-      || !['pending', 'ok', 'already_claimed'].includes(value.outcome)) throw new Error('Invalid share journal');
+      || (!['pending', 'ok', 'already_claimed'].includes(value.outcome)
+        && !(value.stage === 'ClaimShareReward' && value.outcome === 'ready'
+          && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value.attemptId || '')))) throw new Error('Invalid share journal');
     return value;
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
-function writeAttempt(date, stage, outcome = 'pending') {
-  const file = attemptFile(); const temporary = `${file}.${process.pid}.tmp`;
+function writeAttempt(date, stage, outcome, attemptId = randomUUID()) {
+  const file = attemptFile();
+  const temporary = `${file}.${attemptId}.tmp`;
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  let fd;
   try {
-    fd = fs.openSync(temporary, 'w', 0o600);
-    fs.writeFileSync(fd, JSON.stringify({ version: 1, date, stage, outcome })); fs.fsyncSync(fd);
-    fs.closeSync(fd); fd = undefined; fs.renameSync(temporary, file);
-    const directory = fs.openSync(path.dirname(file), 'r');
-    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ version: 1, date, stage, outcome, attemptId }));
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, file);
+    // Win32 flushes a writable file handle. POSIX also syncs the directory entry.
+    const committed = process.platform === 'win32' ? fs.openSync(file, 'r+') : fs.openSync(path.dirname(file), 'r');
+    try { fs.fsyncSync(committed); } finally { fs.closeSync(committed); }
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
     try { fs.unlinkSync(temporary); } catch {}
+  }
+}
+
+// A failed declaration can leave the acknowledged report in place. Dispatch
+// failures instead require a match on the exact pending marker for the RPC.
+function rollbackAttempt(date, stage, attemptId, reportedId) {
+  try {
+    const saved = readAttempt();
+    if (saved?.date !== date || saved.outcome !== 'pending') return false;
+    const own = saved.stage === stage && saved.attemptId === attemptId;
+    const reported = reportedId && saved.stage === 'ReportShare' && saved.attemptId === reportedId;
+    if (stage === 'ClaimShareReward' && (own || reported)) {
+      const readyId = randomUUID();
+      try {
+        writeAttempt(date, stage, 'ready', readyId);
+      } catch {
+        // A failed flush can leave ready visible after rename. Restore the
+        // pending marker only while this rollback still owns that replacement.
+        const visible = readAttempt();
+        if (visible?.date === date && visible.stage === stage
+          && visible.outcome === 'ready' && visible.attemptId === readyId) {
+          writeAttempt(date, saved.stage, 'pending', saved.attemptId);
+        }
+        return false;
+      }
+      return true;
+    }
+    if (own) {
+      fs.unlinkSync(attemptFile());
+      return true;
+    }
+  } catch { /* Keep the conservative record if storage is still unavailable. */ }
+  return false;
+}
+
+// Called synchronously before each RPC.
+function declareAttempt(date, stage, reportedId) {
+  const attemptId = randomUUID();
+  try {
+    writeAttempt(date, stage, 'pending', attemptId);
+    return attemptId;
+  } catch (error) {
+    rollbackAttempt(date, stage, attemptId, reportedId);
+    throw error;
   }
 }
 
@@ -94,10 +145,14 @@ function isDoneToday() {
   return doneDateKey === getDateKey();
 }
 
-/**
- * 判断是否"已领取"错误
- */
+function canUseShareRejection(err) {
+  return (err?.unknown === undefined || err.unknown === false) && err?.outcome === undefined
+    && !err?.isGovernedRejection && !err?.isLocalRequestRejection;
+}
+
+// 保留服务端历史的「已领取」文案和错误码，同时排除冲突的本地拒绝。
 function isAlreadyClaimedError(err) {
+  if (!canUseShareRejection(err)) return false;
   const msg = String(err && err.message || '');
   return Number(err?.code) === 1009001 || /\bcode=1009001\b/.test(msg) || msg.includes('已经领取');
 }
@@ -145,33 +200,46 @@ async function performDailyShare(force = false) {
   lastCheckAt = now;
   running = true;
   const date = getDateKey();
-  let stage = 'journal'; let submitted = false;
+  let stage = 'journal';
+  let submitted = false;
+  let attemptId;
   try {
     const previous = readAttempt();
-    if (previous?.date === date) {
+    const resumeReward = previous?.date === date && previous.outcome === 'ready';
+    if (previous?.date === date && !resumeReward) {
       if (previous.outcome !== 'pending') markDoneToday(date);
-      else log('分享', '本次分享请求已提交、结果待核对，今日不重复提交', {
+      else log('分享', '本次分享缺少完整回执，今日不重复提交', {
         module: 'task', event: DAILY_KEY, result: 'unknown', stage: previous.stage,
       });
       return false;
     }
-    // 检查是否可以分享
-    stage = 'CheckCanShare';
-    const canShareResult = await checkCanShare();
-    if (!canShareResult || !canShareResult.can_share) {
-      markDoneToday(date);
-      log('分享', '今日暂无可领取分享礼包', { module: 'task', event: DAILY_KEY, result: 'none' });
-      return false;
-    }
+    let reportedId;
+    if (!resumeReward) {
+      // 检查是否可以分享
+      stage = 'CheckCanShare';
+      const canShareResult = await checkCanShare();
+      if (!canShareResult || !canShareResult.can_share) {
+        markDoneToday(date);
+        log('分享', '今日暂无可领取分享礼包', { module: 'task', event: DAILY_KEY, result: 'none' });
+        return false;
+      }
 
-    // A failed durable claim prevents sending. Forced checks cannot bypass an
-    // unknown write, including after a restart or a business-only replacement.
+      // A failed durable claim prevents sending. Forced checks cannot bypass an
+      // unknown write, including after a restart or a business-only replacement.
+      if (getDateKey() !== date) return false;
+      stage = 'ReportShare';
+      attemptId = reportedId = declareAttempt(date, stage);
+      submitted = true;
+      await reportShare();
+      attemptId = undefined;
+    }
     if (getDateKey() !== date) return false;
-    stage = 'ReportShare'; writeAttempt(date, stage); submitted = true;
-    await reportShare();
-    if (getDateKey() !== date) return false;
-    stage = 'ClaimShareReward'; writeAttempt(date, stage);
+    stage = 'ClaimShareReward';
+    submitted = false;
+    attemptId = declareAttempt(date, stage, reportedId);
+    submitted = true;
     const claimResult = await claimShareReward();
+    attemptId = undefined;
     const items = Array.isArray(claimResult.items) ? claimResult.items : [];
     if (!items.some(item => toNum(item.id) > 0 && toNum(item.count) > 0)) {
       log('分享', '领取响应未确认奖励，本次结果待核对，今日不重复提交', {
@@ -191,10 +259,22 @@ async function performDailyShare(force = false) {
     try { writeAttempt(date, stage, 'ok'); } catch { /* Pending claim still prevents replay. */ }
     return true;
   } catch (err) {
+    if (attemptId && classifyWriteFailure(err).unsent && rollbackAttempt(date, stage, attemptId)) {
+      log('分享', stage === 'ReportShare' ? '上报请求未发送，稍后重新检查' : '领取请求未发送，稍后补领', {
+        module: 'task', event: DAILY_KEY, result: 'deferred', stage, reason: 'SHARE_REQUEST_UNSENT',
+      });
+      return false;
+    }
     if (submitted && isAlreadyClaimedError(err)) {
       markDoneToday(date);
       try { writeAttempt(date, stage, 'already_claimed'); } catch { /* Keep the pending claim. */ }
       log('分享', '今日分享奖励已领取', { module: 'task', event: DAILY_KEY, result: 'none', stage });
+      return false;
+    }
+    if (!submitted && (stage === 'ReportShare' || stage === 'ClaimShareReward')) {
+      log('分享', stage === 'ReportShare' ? '分享记录保存失败，未发送上报' : '分享已上报，领取记录保存失败，未发送领取请求', {
+        module: 'task', event: DAILY_KEY, result: 'error', stage, reason: 'SHARE_JOURNAL_FAILED',
+      });
       return false;
     }
     const reason = err?.code === 'SHARE_REPLY_DECODE_FAILED' ? err.code : 'SHARE_REQUEST_FAILED';

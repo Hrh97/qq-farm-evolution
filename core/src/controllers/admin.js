@@ -149,7 +149,11 @@ function configureCorsMiddleware(expressApp) {
 
 function configureStaticAssets(expressApp, webDist) {
   if (fs.existsSync(webDist)) {
-    expressApp.use(express.static(webDist));
+    expressApp.use(express.static(webDist, {
+      setHeaders(res, file) {
+        if (file === path.join(webDist, "index.html")) res.setHeader("Cache-Control", "no-store");
+      },
+    }));
     return;
   }
   adminLogger.warn("web build not found", { webDist });
@@ -215,7 +219,9 @@ function registerSpaFallback(expressApp, webDist) {
       });
     }
     if (fs.existsSync(webDist)) {
-      return res.sendFile(path.join(webDist, "index.html"));
+      return res.sendFile(path.join(webDist, "index.html"), {
+        headers: { "Cache-Control": "no-store" },
+      });
     }
     return res
       .status(404)
@@ -332,6 +338,7 @@ function startAdminServer(dataProvider) {
   const {
     cleanupInvalidAdminSessions,
     createAdminSession,
+    invalidateAdminSessions,
     getSession: getAdminSession,
     hasToken: hasAdminToken,
     invalidateAdminSessionAndDisconnect,
@@ -400,6 +407,7 @@ function startAdminServer(dataProvider) {
     userStore,
     requireAdminToken,
     createAdminSession,
+    invalidateAdminSessions,
   });
   registerHealthRoute(app);
   // 二维码图片能力令牌是唯一需要在认证门前注册的只读端点（Bark 内嵌图）。

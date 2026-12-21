@@ -32,7 +32,9 @@ const zone = ref('packages')
 const stockFilter = ref<'all' | 'free' | 'available'>('all')
 const ascending = ref(true)
 const busy = ref(false)
-const mysteryAutoBuy = ref(false)
+const mysteryPurchase = ref<{ enabled: boolean, currencies: string[] } | null>(null)
+const mysteryReading = ref(false)
+let settingsRead = 0
 const nowSeconds = ref(Math.floor(Date.now() / 1000))
 let expiryTimer: ReturnType<typeof setInterval> | undefined
 const selection = ref<any>(null)
@@ -47,7 +49,10 @@ const diamond = computed(() => status.value?.status?.diamond ?? shop.userDiamond
 const loading = computed(() => tab.value === 'rare' ? !!rarePanel.value?.busy : shop.loading || shop.petLoading || shop.decorationLoading || shop.mallLoading || shop.mysteryLoading || shop.extraLoading)
 const rows = computed<any[]>(() => tab.value === 'seed' ? [...seeds.value].sort((a, b) => ascending.value ? a.seedLevel - b.seedLevel : b.seedLevel - a.seedLevel) : tab.value === 'pet' ? pets.value : decorations.value)
 const liveMall = computed(() => mallGoods.value.filter(item => !item.endTime || nowSeconds.value < item.endTime))
-const inZone = computed(() => liveMall.value.filter(item => (item.zone || 'unknown') === zone.value))
+const plumLink = computed(() => route.query.tab === 'mall' && route.query.zone === 'black-plum')
+const inZone = computed(() => liveMall.value.filter(item => zone.value === 'black-plum'
+  ? item.zone === 'featured' && item.activity === 'blackPlum'
+  : (item.zone || 'unknown') === zone.value))
 const available = computed(() => inZone.value.filter(item => item.canBuy))
 const free = computed(() => inZone.value.filter(item => item.isFree && item.price?.free !== false))
 const filters = computed(() => [
@@ -62,6 +67,8 @@ const mallRows = computed(() => {
 })
 const error = computed(() => tab.value === 'rare' ? '' : tab.value === 'seed' ? shop.error : tab.value === 'pet' ? shop.petError : tab.value === 'decoration' ? shop.decorationError : tab.value === 'mall' ? ['monthcard', 'recharge'].includes(zone.value) ? shop.extraError : shop.mallError : shop.mysteryError)
 const zones = computed(() => [
+  ...(plumLink.value || liveMall.value.some(row => row.activity === 'blackPlum')
+    ? [{ key: 'black-plum', title: '黑布林种子' }] : []),
   ...(liveMall.value.some(row => row.zone === 'featured') ? [{ key: 'featured', title: '特惠（限时）' }] : []),
   ...(liveMall.value.some(row => row.zone === 'packages') ? [{ key: 'packages', title: '礼包' }] : []),
   ...(liveMall.value.some(row => !row.zone) ? [{ key: 'unknown', title: '其他商品' }] : []),
@@ -70,7 +77,7 @@ const zones = computed(() => [
 ])
 watch(zones, (entries) => {
   if (!entries.some(entry => entry.key === zone.value))
-    zone.value = entries.find(entry => !['monthcard', 'recharge'].includes(entry.key))?.key || 'packages'
+    zone.value = entries.find(entry => !['black-plum', 'monthcard', 'recharge'].includes(entry.key))?.key || 'packages'
 }, { immediate: true })
 function unavailable(item: any) {
   if (item.isSoldOut || (item.limitCount > 0 && item.boughtNum >= item.limitCount))
@@ -123,15 +130,42 @@ async function refresh() {
   else
     await Promise.all([shop.refreshAll(account), statusStore.fetchStatus(account)])
 }
-async function refreshSettings(account: string) {
-  const seq = generation
+async function refreshSettings() {
+  const request = ++settingsRead
+  const account = String(currentAccountId.value || '')
+  const active = () => mounted && request === settingsRead && account === String(currentAccountId.value)
+  mysteryPurchase.value = null
+  mysteryReading.value = !!account && tab.value === 'mystery'
+  if (!mysteryReading.value)
+    return
   try {
     const { data } = await api.get('/api/settings', { headers: { 'x-account-id': account } })
-    if (mounted && seq === generation && account === String(currentAccountId.value))
-      mysteryAutoBuy.value = data?.data?.automation?.mystery_shop_auto_buy === true
+    const rules = data?.data?.automation
+    if (active() && data?.ok === true && typeof rules?.mystery_shop_auto_buy === 'boolean') {
+      const currencies: string[] = []
+      if (rules.mystery_shop_allow_gold === true)
+        currencies.push('金币')
+      if (rules.mystery_shop_allow_coupon === true)
+        currencies.push('点券')
+      if (rules.mystery_shop_allow_gold_bean === true)
+        currencies.push('金豆豆')
+      mysteryPurchase.value = { enabled: rules.mystery_shop_auto_buy, currencies }
+    }
   }
-  catch { /* settings read failure never changes a saved automation preference */ }
+  catch {
+    // 读取失败时保留重新读取入口，不能把其他账号的授权显示到这里。
+  }
+  finally {
+    if (active())
+      mysteryReading.value = false
+  }
 }
+
+function refreshCurrentTab() {
+  void refreshSettings()
+  void refresh()
+}
+
 async function confirmQuantity(count: string) {
   const saved = selection.value
   if (!saved || busy.value || !mounted || saved.generation !== generation || saved.account !== String(currentAccountId.value))
@@ -196,6 +230,7 @@ async function confirmMystery() {
     busy.value = false
   }
 }
+watch([currentAccountId, tab], refreshSettings)
 watch([tab, zone], () => {
   invalidate()
   stockFilter.value = 'all'
@@ -209,11 +244,16 @@ watch(() => [shop.seeds, shop.pets, shop.decorations, shop.mallGoods], () => {
 watch(currentAccountId, () => {
   invalidate()
   stockFilter.value = 'all'
-  zone.value = 'packages'
+  zone.value = plumLink.value ? 'black-plum' : 'packages'
   shop.clearShopData()
   refresh()
-  refreshSettings(String(currentAccountId.value || ''))
 })
+watch(plumLink, (active) => {
+  if (active)
+    zone.value = 'black-plum'
+  else if (zone.value === 'black-plum')
+    zone.value = 'packages'
+}, { immediate: true })
 watch(() => route.query.tab, (value) => {
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(value)))
     tab.value = value as typeof tab.value
@@ -227,7 +267,6 @@ onMounted(() => {
   if (['seed', 'rare', 'pet', 'decoration', 'mall', 'mystery'].includes(String(route.query.tab)))
     tab.value = route.query.tab as typeof tab.value
   refresh()
-  refreshSettings(String(currentAccountId.value || ''))
 })
 onUnmounted(() => {
   if (expiryTimer)
@@ -240,8 +279,8 @@ onUnmounted(() => {
 <template>
   <section aria-label="商城" class="space-y-4">
     <div class="rounded-xl bg-white p-4 text-gray-900 shadow-sm space-y-5 dark:bg-gray-800 dark:text-gray-100">
-      <ShopAccountHeader :account-name="currentAccount?.name" :level="level" :gold="Number(gold || 0)" :coupon="Number(coupon || 0)" :diamond="Number(diamond || 0)" :gold-bean="Number(bean || 0)" />
-      <ShopTabToolbar v-model:tab="tab" :ascending="ascending" :loading="loading" :disabled="!currentAccountId || busy" @toggle-ascending="ascending = !ascending" @refresh="refresh" />
+      <ShopAccountHeader :account-name="currentAccount?.name" :level="level" :gold="Number(gold || 0)" :coupon="Number(coupon || 0)" :diamond="diamond == null ? null : Number(diamond)" :gold-bean="Number(bean || 0)" />
+      <ShopTabToolbar v-model:tab="tab" :ascending="ascending" :loading="loading" :disabled="!currentAccountId || busy" @toggle-ascending="ascending = !ascending" @refresh="refreshCurrentTab" />
       <p v-if="!currentAccountId" class="py-6 text-center">
         请先选择账号。
       </p>
@@ -270,6 +309,15 @@ onUnmounted(() => {
                 {{ filter.name }} <span class="text-xs tabular-nums">{{ filter.count }}</span>
               </button>
             </div>
+          </div>
+          <div v-if="zone === 'black-plum'" class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-violet-50 px-4 py-3 text-sm text-violet-950 dark:bg-violet-950/40 dark:text-violet-100">
+            <div class="min-w-0 flex-1 basis-52">
+              <strong>琼酿换万金</strong>
+              <p class="mt-1">每日可免费领种。点券或钻石礼包仅手动购买。</p>
+            </div>
+            <RouterLink to="/activity#qingmei" class="inline-flex min-h-10 items-center gap-1 font-semibold underline underline-offset-4">
+              回到酿造 <span class="i-carbon-arrow-right" aria-hidden="true" />
+            </RouterLink>
           </div>
           <template v-if="zone === 'monthcard'">
             <p class="text-sm">
@@ -306,7 +354,7 @@ onUnmounted(() => {
           </template>
           <template v-else>
             <p v-if="!loading && !error && !mallRows.length" role="status" class="py-5 text-center text-sm text-gray-600 dark:text-gray-300">
-              {{ inZone.length ? '没有符合筛选条件的商品' : '当前暂无上架商品' }}
+              {{ inZone.length ? '没有符合筛选条件的商品' : zone === 'black-plum' ? '当前没有符合本期规则的种子礼包' : '当前暂无上架商品' }}
             </p>
             <div class="grid grid-cols-[repeat(auto-fill,minmax(min(100%,238px),1fr))] gap-3">
               <MallGoodsCard v-for="item in mallRows" :key="item.goodsId" :item="item" :disabled="busy || shop.mallLoading || !!shop.mallError" @buy="choose($event, true)" />
@@ -314,10 +362,38 @@ onUnmounted(() => {
           </template>
         </template>
         <template v-else-if="tab === 'mystery'">
-          <div class="flex flex-wrap items-center justify-between gap-3">
-            <p>神秘商人自动购买{{ mysteryAutoBuy ? '已开启' : '未开启' }}</p><BaseButton variant="outline" @click="router.push({ path: '/settings', query: { tab: 'automation' } })">
-              前往设置
-            </BaseButton>
+          <div class="auto-surface">
+            <div class="auto-block auto-row">
+              <div role="status">
+                <h3 class="auto-title">
+                  神秘商人自动购买
+                </h3>
+                <p v-if="mysteryReading" class="auto-muted">
+                  正在读取购买设置…
+                </p>
+                <template v-else-if="mysteryPurchase">
+                  <p v-if="!mysteryPurchase.enabled" class="auto-muted">
+                    未开启
+                  </p>
+                  <p v-else-if="mysteryPurchase.currencies.length" class="auto-muted">
+                    已开启 · 允许使用{{ mysteryPurchase.currencies.join('、') }}
+                  </p>
+                  <p v-else class="auto-muted">
+                    已开启 · 未选货币，不会自动购买
+                  </p>
+                </template>
+                <p v-else-if="!currentAccountId" class="auto-muted">
+                  请先选择账号
+                </p>
+                <button v-else class="auto-button mt-2" type="button" @click="refreshSettings">
+                  读取失败，点击重试
+                </button>
+              </div>
+              <button class="auto-button" type="button" :disabled="!currentAccountId" @click="router.push({ path: '/settings', query: { tab: 'automation', section: 'supply' } })">
+                前往设置
+                <span aria-hidden="true" class="i-carbon-arrow-right" />
+              </button>
+            </div>
           </div>
           <p v-if="!mysteryOffer?.active">
             神秘商人暂未出现。

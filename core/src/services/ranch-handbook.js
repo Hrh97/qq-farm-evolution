@@ -5,12 +5,47 @@ const { metadata } = require('./ranch-model');
 const ACTIONS = new Set(['stockAnimals', 'collectProducts', 'gainRanchXp', 'growAlbum', 'finishBuildings', 'useCans']);
 const SCHEMA = `
 message RanchBookRequest { int32 rarity = 1; int32 type = 2; }
-message RanchBookItem { int32 fruit_id = 1; bool unlocked = 3; }
-message RanchBookReply { repeated RanchBookItem list = 1; int32 type = 6; }
+message RanchBookColor { int32 color = 1; int32 count = 2; int32 score = 3; int32 tier = 4; }
+message RanchBookShine {
+  repeated RanchBookColor colors = 2;
+  int32 collected_colors = 3;
+  int32 progress_value = 4;
+}
+message RanchBookItem { int32 fruit_id = 1; bool unlocked = 3; RanchBookShine shine = 10; }
+message RanchBookReply {
+  repeated RanchBookItem list = 1;
+  int32 total_progress = 2;
+  int32 current_level = 3;
+  int32 type = 6;
+  int32 next_level_progress = 7;
+  bool has_claimable_reward = 8;
+}
+message RanchAlbumRequest { int32 type = 1; }
+message RanchAlbumLevel {
+  int32 level = 1;
+  int32 point_condition = 2;
+  repeated Item rewards = 3;
+  bool can_claim = 4;
+  bool claimed = 5;
+}
+message RanchAlbumLevels {
+  int32 current_level = 1;
+  int32 total_progress = 2;
+  repeated RanchAlbumLevel level_list = 3;
+}
+message RanchAlbumClaim {
+  repeated Item total_rewards = 1;
+  repeated int32 claimed_level_ids = 2;
+  int32 current_level = 3;
+}
 `;
 const ROUTES = Object.freeze({
   ranchBook: { service: 'gamepb.illustratedpb.IllustratedService', method: 'GetIllustratedListV2',
     request: 'RanchBookRequest', reply: 'RanchBookReply', writing: false },
+  albumLevels: { service: 'gamepb.illustratedpb.IllustratedService', method: 'GetIllustratedLevelListV2',
+    request: 'RanchAlbumRequest', reply: 'RanchAlbumLevels', writing: false },
+  claimAlbum: { service: 'gamepb.illustratedpb.IllustratedService', method: 'ClaimAllRewardsV2',
+    request: 'RanchAlbumRequest', reply: 'RanchAlbumClaim', writing: true },
 });
 const primaryProduct = new Map(metadata.animals.map(animal => [String(animal.id), animal.product_item?.id]));
 

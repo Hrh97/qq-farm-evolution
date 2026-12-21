@@ -240,7 +240,7 @@ test('farm and help rearming cannot postpone the shared unknown-maturity discove
   assert.equal(ctx.nextStealRunAt, now + 350000);
 });
 
-test('the scheduler dispatches the farm and ranch clocks separately and shares help opportunities while only farm help observes the farm XP cap', async () => {
+test('the scheduler dispatches the farm and ranch clocks separately and shares help opportunities while only farm help observes the farm XP cap', async t => {
   let now = Date.UTC(2026, 11, 10, 14);
   const start = now;
   const calls = [];
@@ -450,6 +450,25 @@ test('the scheduler dispatches the farm and ranch clocks separately and shares h
   ctx.nextHelpRunAt = 0;
   const restored = ctx.sharedCheckTimes(now, scheduler);
   assert.deepEqual([restored.farmAt, restored.helpAt], [now, now], 'missing warm clocks recover on the next turn');
+
+  await t.test('one-second patrols keep ranch production, cleaning and a friend maturity on separate turns', async () => {
+    Object.assign(ctx.CONFIG, { farmCheckIntervalMin: 1000, farmCheckIntervalMax: 1000,
+      helpCheckIntervalMin: 1000, helpCheckIntervalMax: 1000 });
+    ctx.nextFarmRunAt = ctx.nextHelpRunAt = ctx.nextStealRunAt = now + 1000;
+    ctx.armStealWake = (_time, checked) => { if (checked) ctx.nextStealRunAt = now + 1000; };
+    friendMaturity = now + 4000;
+    const until = now + 8500;
+    ctx.onRanchScheduleChanged();
+    ctx.scheduleUnifiedNextTick();
+    for (let n = 0; n < 60; n++) {
+      const [key, task] = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (task.at > until) break;
+      await fire(key, task.at);
+    }
+    assert.equal(calls.filter(x => x === 'ranch-steal').length, 1);
+    for (const lane of ['farm', 'help', 'steal', 'ranch-farm', 'ranch-help'])
+      assert.equal(calls.filter(x => x === lane).length, 8, lane);
+  });
 });
 
 test('queued push fast-lane rechecks protection before harvest, with normal behavior restored afterward', async () => {
@@ -458,12 +477,17 @@ test('queued push fast-lane rechecks protection before harvest, with normal beha
   const ctx = {
     process: { env: { FARM_ACCOUNT_ID: 'synthetic-idle-account' } }, Date,
     getPauseRemainMs: () => paused, toNum: Number, isPriorityGid: () => true,
+    getWs: () => oldRun, isConnected: () => true, getUserState: () => ({ gid: 19 }),
+    isAutomationOn: () => true, getFriendBlacklist: () => [], rememberHarvest() {},
     friendActivity: { isFriendOnlineRecently: () => true }, fastLaneRipeLandIds: () => [1],
     fastLaneRecent: new Map(), fastLaneInFlight: new Map([[42, oldRun]]),
     stealHarvest: async () => { calls++; return {}; }, sumHarvestItemCount: () => ({ total: 1 }),
     recordOperation() {}, log() {}, recordEvent() {}, fastLaneDailyText: () => '', sellAllFruits: async () => {},
   };
-  vm.createContext(ctx); vm.runInContext(actualFunction('services/friend-visit.js', 'fastLaneSteal'), ctx);
+  Object.assign(ctx, require('../src/services/harvest-capacity'), { harvestHold: null, capacityStop: Symbol('capacity') });
+  vm.createContext(ctx);
+  for (const name of ['harvestOwner', 'capacityRetryAt', 'collectFromFriend', 'fastLaneSteal'])
+    vm.runInContext(actualFunction('services/friend-visit.js', name), ctx);
   await ctx.fastLaneSteal(42, []); const queued = ctx.fastLaneInFlight.get(42);
   paused = 60_000; release(); await queued; assert.equal(calls, 0);
   ctx.fastLaneRecent.clear(); ctx.fastLaneInFlight.clear(); paused = 0;
@@ -570,4 +594,61 @@ test('friend ranch clock logs one transition to ready even as the due timestamp 
   knownAt += 20_000;
   clock.refresh();
   assert.equal(reports.at(-1).at, knownAt);
+});
+
+test('每日静默中独立唤醒自己的游历，手动暂停、成熟保护和断线优先，原静默期限保留', async () => {
+  const { getDailyQuietRemainMs } = require('../src/utils/pause-until');
+  const hours = { enabled: true, start: '23:00', end: '08:30', pauseUntil: '2026-12-20T07:01' };
+  let now = Date.parse('2026-12-20T07:00:00+08:00');
+  const end = now + 90 * 60000;
+  let scheduled;
+  let next = now + 2000;
+  let harvest = true;
+  let currentSocket = { readyState: 1 };
+  let trips = 0;
+  let quietUntil;
+  const actions = {
+    nextQuietAt: () => next,
+    async tickQuiet(current) {
+      if (!current()) { next = now + 5000; return; }
+      trips++;
+      next = Infinity;
+      currentSocket = { readyState: 1 };
+      assert.equal(current(), false, '同一个账号换连接后停止');
+    },
+  };
+  const ctx = {
+    unifiedSchedulerRunning: true, isRunning: true, loginReady: true, friendSyncPaused: false, unifiedTickActive: false,
+    farmTaskRunning: false, stealTaskRunning: false, ownHarvestStrikeRunning: false, lastPauseAnnounceAt: now,
+    getWs: () => currentSocket, Date: { now: () => now }, getFriendQuietHours: () => hours,
+    getAutomation: () => ({ farm: true, harvest: true }), ownHarvestIsImminent: () => harvest,
+    OWN_HARVEST_RESERVE_MS: 10000, armOwnHarvestGuard() {}, isFarmSummaryReadActive: () => false,
+    nextActivityRewardsAt: () => now - 1000, getIdleProtectionUntil: () => 0,
+    pauseRemainMsNow: () => getDailyQuietRemainMs(hours, now),
+    onTimer_shop_travel: () => assert.fail('常规商店和活动仍应静默'),
+    farmCheckTimes: () => ({ dogAt: Infinity }), nextHelpDispatchAt: () => Infinity,
+    setIdleProtectionUntil() {}, markIdleQuietUntil: value => { quietUntil = value; }, pauseAceReports() {},
+    ranchScheduler: { offer() {}, farmTurnEnded() {} },
+    workerScheduler: { clear() {}, setTimeoutTask: (_key, delay, fn) => { scheduled = { delay, fn }; } },
+    require(name) {
+      if (name === '../services/pet-travel-timing') return require('../src/services/pet-travel-timing');
+      assert.equal(name, '../services/shop-travel-actions');
+      return actions;
+    },
+  };
+  vm.createContext(ctx);
+  const names = ['quietTravelDue', 'runQuietTravel', 'runUnifiedTick', 'scheduleUnifiedNextTick', 'onTimer_unified_next_tick'];
+  vm.runInContext(names.map(name => actualFunction('core/worker.js', name)).join('\n'), ctx);
+  ctx.scheduleUnifiedNextTick();
+  assert.equal(scheduled.delay, 60000);
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.equal(trips, 0);
+  assert.equal(scheduled.delay, 5000);
+  harvest = false;
+  now += scheduled.delay;
+  await scheduled.fn();
+  assert.equal(trips, 1);
+  assert.equal(quietUntil, end);
+  assert.equal(now + scheduled.delay, end);
 });

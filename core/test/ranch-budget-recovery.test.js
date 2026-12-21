@@ -158,7 +158,7 @@ test('B1 图鉴领奖不再每轮无条件执行，只在红点触发或兜底�
     '网络层未派发图鉴红点事件');
 });
 
-test('B2 点券物品 ID 必须是 1002（500 在物品目录里不存在）', () => {
+test('B2 图鉴奖励按等级列表核对领取，物品目录里点券 ID 是 1002', () => {
   const taskSrc = fs.readFileSync(path.join(repo, 'core/src/services/task.js'), 'utf8');
   const items = require('../src/gameConfig/ItemInfo.json');
   const arr = Array.isArray(items) ? items : (items.items || Object.values(items));
@@ -166,9 +166,9 @@ test('B2 点券物品 ID 必须是 1002（500 在物品目录里不存在）', (
   assert.ok(coupon, '物品目录里应存在 ID=1002');
   assert.equal(String(coupon.name), '点券');
   assert.ok(!arr.some(row => Number(row.id) === 500), 'ID=500 不应存在于物品目录');
-  // getTicketBalanceFromBag 必须找 1002
-  const fn = taskSrc.slice(taskSrc.indexOf('async function getTicketBalanceFromBag'));
-  assert.ok(fn.slice(0, 600).includes('=== 1002'), 'getTicketBalanceFromBag 仍找错误的点券 ID');
+  // 上游 v2.9.x 起图鉴改为逐级读取等级列表并校验领取回执，不再用背包前后点券差值
+  assert.ok(taskSrc.includes('GetIllustratedLevelListV2'), '图鉴应读取等级列表核对资格');
+  assert.ok(taskSrc.includes('farm-illustrated-rewards'), '图鉴领取应走等级核对与回执校验模块');
 });
 
 test('C1 自动化背包读取走短 TTL 缓存，且与面板缓存分开', () => {

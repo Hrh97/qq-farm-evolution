@@ -169,6 +169,12 @@ function registerAdminFriendRoutes({
     try {
       const forceSync = req.query.forceSync === "true";
       const data = await provider.getFriends(accountId, forceSync);
+      if (req.query.scope === "bad" && Array.isArray(data)) {
+        const excluded = new Set(store.getFriendBlacklist(accountId));
+        return res.json({ ok: true, data: data
+          .filter(friend => !excluded.has(Number(friend.gid)))
+          .map(({ gid, name, level }) => ({ gid, name, level })) });
+      }
       res.json({ ok: true, data });
     } catch (error) {
       sendProviderError(res, error);
@@ -408,6 +414,7 @@ function registerAdminFriendRoutes({
     const metaByGid = await getFriendMetaByGid(provider, accountId);
     res.json({
       ok: true,
+      target: store.getFriendBadTarget?.(accountId) ?? "",
       data: formatFriendBlacklist(list, metaByGid),
     });
   });
@@ -427,6 +434,10 @@ function registerAdminFriendRoutes({
         .map(Number)
         .filter(Number.isFinite),
     )];
+    const target = store.getFriendBadTarget?.(accountId) ?? "";
+    if (target && target !== String(gid) && !list.includes(gid)) {
+      return res.status(409).json({ ok: false, error: "自动控制只允许对指定好友放虫放草" });
+    }
     const next = list.includes(gid)
       ? list.filter((item) => item !== gid)
       : [...list, gid]; // list 已归一化去重，不会写出重复/字符串 gid
@@ -440,6 +451,7 @@ function registerAdminFriendRoutes({
     const metaByGid = await getFriendMetaByGid(provider, accountId);
     res.json({
       ok: true,
+      target: store.getFriendBadTarget?.(accountId) ?? "",
       data: formatFriendBlacklist(saved, metaByGid),
     });
   });
