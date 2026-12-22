@@ -18,7 +18,7 @@ function copySources(directory) {
   for (const entry of fs.readdirSync(path.join(sourceRoot, directory), { withFileTypes: true })) {
     const relative = path.join(directory, entry.name);
     if (entry.isDirectory()) copySources(relative);
-    else if (entry.isFile() && entry.name.endsWith('.js')) write(relative, fs.readFileSync(path.join(sourceRoot, relative)));
+    else if (entry.isFile() && /\.(?:js|json|proto)$/.test(entry.name)) write(relative, fs.readFileSync(path.join(sourceRoot, relative)));
   }
 }
 const git = args => execFileSync('git', args, { cwd: fixture, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -32,6 +32,9 @@ test('real admitted host holds a lifetime flock and is adopted after manager dis
   write('.gitignore', 'tmp/\ncore/data/\ncore/node_modules\nisolated-test-data/\nremote.git/\n');
   write('core/client.js', '// Synthetic management entry. No network or game login.\n');
   write('docs/HANDOFF.md', 'Isolated session process fixture; no real accounts or gateway access.\n');
+  for (const file of ['core/test/wx-http-403.test.js', 'core/test/wx-qr-rescan.test.js']) {
+    write(file, fs.readFileSync(path.join(sourceRoot, file)));
+  }
   write('core/test/synthetic-adapter.test.js', "require('node:test')('synthetic adapter fixture is isolated',()=>require('node:assert/strict').ok(process.env.FARM_DATA_DIR));\n");
   // Only the adapter in this separately committed synthetic repository is a
   // fake. Admission, process entry, registry, socket authentication and flock
@@ -63,8 +66,18 @@ exports.createSessionGameAdapter=async()=>{
   const materialized = publish.prepareRuntimeWorkspace({ repoRoot: fixture, runId: 'session-process', commit, dataDir });
   const runtimeRoot = materialized.runtimeRoot;
   await validation.runEvolutionValidation({ repoRoot: runtimeRoot, dataDir, execute: (bin, args, options) => new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: options.cwd, env: options.env, stdio: 'ignore' });
-    child.once('error', reject); child.once('exit', code => code === 0 ? resolve({ code }) : reject(new Error('Synthetic validation failed')));
+    // An inherited node:test context silently skips the nested test runner.
+    const env = { ...options.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(bin, args, { cwd: options.cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let report = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { report += chunk; });
+    child.once('error', reject);
+    child.once('close', code => {
+      if (code !== 0 || !report.includes('微信 HTTP 403 回调') || !report.includes('微信 HTTP 403 按实际阶段'))
+        return reject(new Error('Nested session validation did not exercise both WeChat suites'));
+      resolve({ code });
+    });
   }) });
   publish.recordApplyTarget(dataDir, { runId: 'session-process', commit, runtimeRoot,
     sourceFingerprint: validation.logicSnapshot(runtimeRoot).fingerprint, holdDigest: publish.holdDigest(manifest), createdAt: Date.now() });

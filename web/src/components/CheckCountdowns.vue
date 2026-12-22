@@ -2,7 +2,7 @@
 import { useIntervalFn } from '@vueuse/core'
 import { computed, ref } from 'vue'
 import { useStatusStore } from '@/stores/status'
-import { formatDuration } from '@/utils/duration'
+import { formatBeijingMinute, formatDuration } from '@/utils/duration'
 
 const props = defineProps<{ ranch?: boolean }>()
 const store = useStatusStore()
@@ -41,7 +41,10 @@ const nextHarvest = computed(() => {
   if (!status.value?.connection?.connected || seconds == null || !Number.isFinite(seconds))
     return ''
   const left = remaining(seconds)
-  return left ? formatDuration(left) : '已到收获时间'
+  // Anchor the clock to the same snapshot as the countdown. A late or
+  // fractional browser tick must not push the target into the next minute.
+  const at = left && store.statusReceivedAt ? formatBeijingMinute(store.statusReceivedAt + seconds * 1000) : ''
+  return { at, time: left ? formatDuration(left) : '已到收获时间' }
 })
 const nextFarmCheck = computed(() => countdown(checks.value?.farmRemainSec, checks.value?.farmEnabled))
 const nextHelpCheck = computed(() => countdown(checks.value?.helpRemainSec, checks.value?.helpEnabled))
@@ -67,13 +70,16 @@ const nextStealKnown = computed(() => {
       <h2 class="inline-flex items-center gap-2 text-base font-semibold">
         <span class="i-carbon-time text-lg text-[var(--theme-primary)]" />下次检查
       </h2>
-      <span v-if="helpExpCapped" class="text-xs text-amber-700 dark:text-amber-300" title="今日农场帮助经验已达上限，北京时间 0 点恢复。牧场好友清理照常。">
+      <span v-if="helpExpCapped" class="text-xs text-amber-700 dark:text-amber-300" title="今日农场帮助经验已达上限。开启自动帮忙时只帮有护主犬的好友，北京时间 0 点恢复普通帮助。牧场好友清理照常。">
         帮助经验上限
       </span>
     </header>
     <div v-if="nextHarvest" class="harvest">
-      <span class="inline-flex items-center gap-2"><span class="i-carbon-crop-growth text-lg" />最近收获</span>
-      <strong>{{ nextHarvest }}</strong>
+      <span class="inline-flex items-center gap-2">
+        <span class="i-carbon-crop-growth text-lg" />最近收获
+        <time v-if="nextHarvest.at" class="font-semibold tabular-nums" title="预计收获时间（北京）">{{ nextHarvest.at }}</time>
+      </span>
+      <strong>{{ nextHarvest.time }}</strong>
     </div>
     <dl>
       <div>

@@ -86,10 +86,13 @@ function album(book, animals, itemDto, fail) {
       return { color, name, count: cell?.count || 0, score: cell?.score || 0, tier: tiers[cell?.tier] || '' };
     });
     const collected = shades.filter(shade => shade.count > 0).length;
-    if (row.shine.collected_colors && row.shine.collected_colors !== collected)
-      fail('RANCH_RESPONSE_MISMATCH', '闪耀图鉴的颜色数与明细不符');
+    // The summary can differ from the returned history. Count only named
+    // colours with positive counts. Reward eligibility uses separate level data.
+    const summary = row.shine.collected_colors;
+    const partial = summary && summary !== collected;
     entries.push({ id: String(id), name: animal?.name || item.name, image: cubImage(breed) || item.image || '',
-      shades, collected });
+      shades, collected, ...(partial && { partial: true,
+        ...(integer(summary) && summary <= shades.length && { reportedCollected: summary }) }) });
   }
   return { unlocked: true, level: book.current_level, points: book.total_progress, next: book.next_level_progress,
     canClaim: book.has_claimable_reward === true, entries };
@@ -124,9 +127,9 @@ function placementTime(row) {
 
 // Production belongs to one placed ornament. It is neither an inventory
 // balance nor a receipt. An unfamiliar timer must not hide the decoration.
-function displayProduction(row, now, start = placedTime(row)) {
+function displayProduction(row, now, start = placedTime(row), allowUndated = false) {
   const bytes = row.production;
-  if (!start || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
+  if ((!start && !allowUndated) || !integer(now) || !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 64) return null;
   try {
     const reader = require('protobufjs/minimal').Reader.create(bytes);
     const values = new Map();
@@ -154,8 +157,20 @@ function displayProduction(row, now, start = placedTime(row)) {
   }
 }
 
-const adultIds = new Map(require('../gameConfig/RanchManual.json').animals
-  .map(row => [String(row.id), String(row.product_item?.id)]));
+const catalog = require('../gameConfig/RanchManual.json').animals;
+const adultIds = new Map(catalog.map(row => [String(row.id), String(row.product_item?.id)]));
+
+// Giant adults are separate products. Only join a documented adult to the
+// matching giant cub and species, never extend the breeding or claim lists.
+const giantAdults = new Map();
+const adultItems = new Map(require('../gameConfig/ItemInfo.json').filter(row => row.type === 106).map(row => [row.id, row]));
+for (const animal of catalog) {
+  if (!animal.giant_cub_item_id) continue;
+  const giant = adultItems.get(2000000 + animal.giant_cub_item_id);
+  const base = adultItems.get(animal.product_item?.id);
+  if (base && giant?.name === `巨大${base.name}`)
+    giantAdults.set(String(giant.id), { ...animal, name: giant.name });
+}
 
 function ornament(row, now) {
   const animal = row.box?.items?.[0]?.detail?.animals?.[0];
@@ -245,23 +260,108 @@ function fromInventory(item) {
 }
 
 // A truncated box can identify the occupant without identifying its colour.
-// Require an explicit slot and placement time and reject contradictory IDs.
-function placedOrnament(row, now) {
+// The caller requires a slot or an independent production record.
+function placedOrnament(row, now, placedAt = placedTime(row)) {
   const items = row.box?.items || [], product = items[0];
   const animals = product?.detail?.animals || [], animal = animals[0];
-  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  let item = String(row.item ?? 0) === '0' ? product?.id : row.item;
+  if (String(item ?? 0) === '0') {
+    // A nested adult product must agree with both the species and the cub.
+    const source = byCub(animal?.cub);
+    if (!placedAt || placedAt > now + 60000 || !source || source.animalId !== String(animal.breed)
+      || adultIds.get(source.animalId) !== String(animal.product)) return null;
+    item = animal.product;
+  }
   const entry = ornament({ ...row, item }, now);
   if (entry.known) return entry;
   const breed = breeds.find(b => adultIds.get(b.animalId) === entry.itemId);
   const matches = (value, expected) => String(value ?? 0) === '0' || String(value) === expected;
-  if (!breed || !entry.placedAt || entry.placedAt > now + 60000 || items.length > 1 || animals.length > 1
+  if (!breed || !placedAt || placedAt > now + 60000 || items.length > 1 || animals.length > 1
     || !matches(product?.id, entry.itemId) || !matches(animal?.breed, breed.animalId)
     || !matches(animal?.cub, breed.itemId)) return null;
   // Do not borrow colour, effect or score from a similar animal in the bag.
   const brief = ornament({ ...row, item, box: null }, now);
-  const production = displayProduction(row, now);
-  return { ...brief, name: '闪耀' + breed.name, animalId: breed.animalId, image: cubImage(breed),
+  const production = displayProduction(row, now, placedAt);
+  return { ...brief, placedAt, name: `闪耀${breed.name}`, animalId: breed.animalId, image: cubImage(breed),
     ...(production && { production }) };
+}
+
+// This fallback only labels a numbered display. Claims still use exhibit().
+// A pair comes from the panel and the scene, never two rows of one response.
+function partialDisplay(rows, now, allSlots) {
+  const [left, right] = rows.map(row => {
+    const product = row.box?.items?.[0];
+    if (uid(row.item)) return String(row.item);
+    if (uid(product?.id)) return String(product.id);
+    const nested = String(product?.detail?.animals?.[0]?.product);
+    return giantAdults.has(nested) ? nested : '0';
+  });
+  const sameAdult = allSlots && left === right && (giantAdults.get(left)
+    || catalog.find(a => String(a.product_item?.id) === left));
+  // If one copy is undated, keep only the dated giant's own details and clock.
+  if (sameAdult && giantAdults.has(left) && rows.some(placedTime))
+    rows = rows.filter(row => String(row.placed_at_ms ?? 0) !== '0');
+  const start = placedTime(rows[0]);
+  if (rows.some(row => placedTime(row) !== start || (!start && String(row.placed_at_ms ?? 0) !== '0'))
+    || start > now + 60000) return;
+  const timers = rows.filter(row => row.production?.length)
+    .map(row => displayProduction(row, now, start, true));
+  const [first] = timers;
+  const production = first && timers.every(t => t?.count === first.count && t.nextAt === first.nextAt) ? first : null;
+  if (!production && !sameAdult && !(start && (giantAdults.has(left) || giantAdults.has(right)))) return;
+
+  // A placement can lose its item UID. Only the adult, breed and cub of this
+  // placement may identify it. An egg, a different batch or conflicting IDs
+  // must not fill in the gap.
+  const products = rows.flatMap(row => row.box?.items || []);
+  const animals = products.flatMap(product => product.detail?.animals || []);
+  const ids = values => new Set(values.map(id => String(id ?? 0)).filter(id => id !== '0'));
+  const instances = ids([...rows.map(r => r.uid), ...products.map(p => p.uid)]);
+  if (instances.size > 1) return;
+  const adults = ids([...rows.map(r => r.item), ...products.map(p => p.id), ...animals.map(a => a.product)]);
+  const species = ids(animals.map(a => a.breed));
+  const cubs = ids(animals.map(a => a.cub));
+  // The timer is a slot field. If both snapshots agree on the placement
+  // and the timer, a conflicting animal detail cannot invalidate that clock.
+  function conflictingDetail() {
+    if (!sameAdult) return;
+    const entry = ornament({ slot: rows[0].slot, item: '0' }, now);
+    return { ...entry, reportedAdult: sameAdult.name, image: require('../config/gameConfig').getItemImageById(left), placedAt: start,
+      ...(start && timers.length === 2 && production && { production }) };
+  }
+  if (adults.size > 1 || species.size > 1 || cubs.size > 1) return conflictingDetail();
+  const [adult] = adults;
+  const [speciesId] = species;
+  const [cub] = cubs;
+  const giant = giantAdults.get(adult);
+  if (giant) {
+    const shineCub = breeds.find(b => b.animalId === String(giant.id))?.itemId;
+    if ((speciesId && speciesId !== String(giant.id)) || (cub && ![String(giant.cub_item_id),
+      String(giant.giant_cub_item_id), shineCub].includes(cub))) return conflictingDetail();
+    const shades = animals.map(a => a.glow?.color).filter(Boolean);
+    const consistent = shades.every(c => c.id === shades[0].id && c.tier === shades[0].tier && c.score === shades[0].score);
+    const row = consistent && rows.find(r => r.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color);
+    const entry = ornament({ slot: rows[0].slot, box: row?.box, item: adult, uid: '0' }, now);
+    return { ...entry, known: false, name: `闪耀${giant.name}`, animalId: String(giant.id),
+      image: require('../config/gameConfig').getItemImageById(adult), placedAt: start, ...(production && { production }) };
+  }
+  // Accept a base cub ID only when both adult records and the species
+  // independently identify that cub. It is never a breeding or claim ID.
+  const baseCub = sameAdult && speciesId === String(sameAdult.id) && cub === String(sameAdult.cub_item_id);
+  const breed = breeds.find(b => (!adult || adultIds.get(b.animalId) === adult)
+    && (!speciesId || speciesId === b.animalId) && (!cub || cub === b.itemId || baseCub)
+    && (adult || speciesId || cub));
+  // The breeding shop is a subset of the adult catalogue. An explicit
+  // matching product and animal suffice for the label, never for buying.
+  const match = !breed && !cub && (sameAdult && !speciesId ? sameAdult
+    : speciesId && adultIds.get(speciesId) === adult && catalog.find(a => String(a.id) === speciesId));
+  if (!breed && !match && (adult || speciesId || cub)) return conflictingDetail();
+  const item = adult || (breed && adultIds.get(breed.animalId)) || '0';
+  const row = rows.find(r => r.box?.items?.[0]?.detail?.animals?.[0]?.glow?.color) || rows[0];
+  const entry = ornament({ ...row, item, uid: '0' }, now);
+  const name = breed?.name || match?.name;
+  return { ...entry, ...(production && { production }), placedAt: start, name: name ? `闪耀${name}` : '闪耀动物',
+    animalId: breed?.animalId || (match && String(match.id)) || '', image: cubImage(breed) };
 }
 
 // Counts in the five active colour bonuses describe the current display,
@@ -307,11 +407,10 @@ function unnumberedOrnament(row, now, bonuses) {
   if (uid(row.uid) || uid(product?.uid)) return;
   const placedAt = placementTime(row);
   if (!placedAt || placedAt > now + 60000) return;
-  const item = String(row.item ?? 0) === '0' ? product?.id : row.item;
-  const entry = ornament({ ...row, item, slot: 0 }, now);
-  if (!entry.known || !entry.tier || !entry.score) return;
+  const entry = placedOrnament(row, now, placedAt);
+  if (!entry || (entry.known && (!entry.tier || !entry.score))) return;
   const production = displayProduction(row, now, placedAt);
-  if (!production && !bonuses?.values?.get(entry.color)?.count) return;
+  if (!production && (!entry.known || !bonuses?.values?.get(entry.color)?.count)) return;
   return { ...entry, placedAt, unnumbered: true, ...(production && { production }) };
 }
 
@@ -326,6 +425,7 @@ function readableDisplay(raw, now) {
   const scene = raw.sceneExhibit?.kind === 3 ? raw.sceneExhibit : null;
   const bonuses = current.length > 1 ? { conflict: true } : displayEffects([...current, scene]);
   const unnumbered = [new Map(), new Map()];
+  const sources = new Map();
   const entries = [];
   const byInstance = new Map(), placed = new Map(), stored = new Map();
   let complete = !!live;
@@ -344,6 +444,10 @@ function readableDisplay(raw, now) {
       if (shinePanel) complete = false;
       return;
     }
+    if (shinePanel && row.slot) {
+      if (!sources.has(row.slot)) sources.set(row.slot, []);
+      sources.get(row.slot).push(row);
+    }
     const nested = row.box?.items?.[0];
     const id = uid(row.uid) ? String(row.uid) : uid(nested?.uid) ? String(nested.uid) : '';
     let entry = ornament({ ...row, uid: id }, now);
@@ -361,15 +465,18 @@ function readableDisplay(raw, now) {
     // its quantity. Prefer the identified copy when the same bag supplies it.
     const traits = [entry.itemId, entry.score, entry.tier, entry.color].join(':');
     const alike = !row.slot && stored.get(traits);
-    const prior = (row.slot && placed.get(row.slot)) || (id && byInstance.get(id))
-      || (alike && (!id || !alike.uid) && alike);
+    // A bag UID can suppress a second copy in stock, never another slot.
+    const instance = id && byInstance.get(id);
+    if (row.slot && instance && instance.slot !== row.slot) complete = false;
+    const prior = row.slot ? placed.get(row.slot) : instance || (alike && (!id || !alike.uid) && alike);
     if (prior) {
       if (row.slot && prior.slot === entry.slot && prior.itemId === entry.itemId
         && (!prior.uid || !id || prior.uid === id)) {
         // Preserve the richer fields from the other response for this one
         // identifiable occupant. A partial list remains ineligible for writes.
         if (!prior.known && entry.known) {
-          const production = entry.production || prior.production;
+          const production = entry.production || (entry.placedAt === prior.placedAt && prior.production);
+          if (!production) delete prior.production;
           Object.assign(prior, entry, { uid: entry.uid || prior.uid, placedAt: entry.placedAt || prior.placedAt });
           if (production) prior.production = production;
           if (prior.uid) byInstance.set(prior.uid, prior);
@@ -407,16 +514,45 @@ function readableDisplay(raw, now) {
       if (!!row?.slot === placedFirst) include(row, false, true);
   }
   for (const item of raw.bag?.physical_items || []) include(fromInventory(item), false);
+  for (const [slot, rows] of sources) {
+    const prior = placed.get(slot);
+    if (prior?.production || bonuses?.conflict || (!prior && placed.size >= DISPLAY_CAPACITY)) continue;
+    if (rows.length > 1 && (rows.length !== 2 || !scene?.pieces?.includes(rows[1])
+      || !current[0]?.pieces?.includes(rows[0]))) continue;
+    const partial = partialDisplay(rows, now, bonuses?.count === sources.size);
+    if (!partial) continue;
+    if (prior) {
+      if (!partial.production || partial.itemId !== prior.itemId || partial.placedAt !== prior.placedAt) continue;
+      prior.production = partial.production;
+    } else {
+      placed.set(slot, partial);
+      entries.push(partial);
+    }
+    complete = false;
+  }
   const numbered = [...placed.values()];
   const conflict = !fitsEffects(numbered, bonuses);
   if (complete && !conflict && (!bonuses || bonuses.count === numbered.length)) return live;
   // A partial list cannot override a confirmed count. When the two sources
   // disagree on identities, keep only their common records and the bonuses.
   const [panelRows, sceneRows] = unnumbered;
+  // An unnumbered timer can complete one matching detailed record, never two.
+  const detailed = unnumbered.flatMap(rows => [...rows.values()]).filter(row => row.known);
+  for (const rows of unnumbered) {
+    for (const [key, brief] of rows) {
+      if (brief.known) continue;
+      const matches = detailed.filter(row => row.itemId === brief.itemId && row.placedAt === brief.placedAt);
+      if (!matches.length) continue;
+      rows.delete(key);
+      const entry = matches[0];
+      if (matches.every(row => placementKey(row) === placementKey(entry)))
+        rows.set(placementKey(entry), { ...entry, production: entry.production || brief.production });
+    }
+  }
   const others = [];
   for (const key of new Set([...panelRows.keys(), ...sceneRows.keys()])) {
     if (panelRows.size && sceneRows.size && !(panelRows.has(key) && sceneRows.has(key))) continue;
-    const extra = panelRows.get(key) || sceneRows.get(key);
+    const extra = panelRows.get(key)?.production ? panelRows.get(key) : sceneRows.get(key) || panelRows.get(key);
     if (numbered.some(row => row.itemId === extra.itemId && row.placedAt === extra.placedAt)) continue;
     others.push(extra);
   }

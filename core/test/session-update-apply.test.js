@@ -35,8 +35,18 @@ function waitMessage(child, type, timeoutMs = 30000) {
 }
 async function validate(root, dataDir) {
   await validation.runEvolutionValidation({ repoRoot: root, dataDir, execute: (bin, args, options) => new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: options.cwd, env: options.env, stdio: 'ignore' });
-    child.once('error', reject); child.once('exit', code => code === 0 ? resolve({ code }) : reject(new Error('Synthetic source validation failed')));
+    // An inherited node:test context silently skips the nested test runner.
+    const env = { ...options.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(bin, args, { cwd: options.cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    let report = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { report += chunk; });
+    child.once('error', reject);
+    child.once('close', code => {
+      if (code !== 0 || !report.includes('微信 HTTP 403 回调') || !report.includes('微信 HTTP 403 按实际阶段'))
+        return reject(new Error('Nested session validation did not exercise both WeChat suites'));
+      resolve({ code });
+    });
   }) });
 }
 
@@ -46,6 +56,9 @@ test('the real stop-tree helper preserves the host while a new management proces
   write('.gitignore', 'tmp/\ncore/data/\ncore/node_modules\nremote.git/\nisolated-data/\n');
   write('docs/HANDOFF.md', 'Synthetic process update fixture: local fake transport, no real authentication or game requests.\n');
   write('core/client.js', '// The synthetic manager is launched separately.\n');
+  for (const file of ['core/test/wx-http-403.test.js', 'core/test/wx-qr-rescan.test.js']) {
+    write(file, fs.readFileSync(path.join(source, file)));
+  }
   write('core/test/synthetic.test.js', "require('node:test')('isolated synthetic source',()=>require('node:assert/strict').ok(process.env.FARM_DATA_DIR));\n");
   write('core/src/runtime/session-game-adapter.js', `
 const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');
