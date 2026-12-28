@@ -91,6 +91,18 @@ function credentialFailureDiagnostic(error) {
     return { stage, httpStatus, upstreamStatus: Number.isInteger(source.wxCode) ? source.wxCode : httpStatus,
         refreshStageCompleted: source.tokenRefreshSucceeded === true };
 }
+const discoveryFailures = new Set(['timeout', 'transient_network', 'network', 'http_status', 'invalid_json', 'invalid_structure']);
+function nodeDiscoveryDiagnostic(error) {
+    const { discoveryKind, discoveryFailure, httpStatus } = error;
+    return {
+        stage: 'node_discovery',
+        kind: discoveryKind === 'long' || discoveryKind === 'short' ? discoveryKind : 'unknown',
+        failure: discoveryFailures.has(discoveryFailure) ? discoveryFailure : 'unknown',
+        httpStatus: discoveryFailure === 'http_status' && Number.isInteger(httpStatus)
+            && httpStatus >= 100 && httpStatus <= 599 && (httpStatus < 200 || httpStatus >= 300) ? httpStatus : null,
+        refreshStageCompleted: error.tokenRefreshSucceeded === true,
+    };
+}
 function persistCredentialFields(accountId, updates) {
     try {
         if (typeof addOrUpdateAccount !== 'function') throw new Error('store unavailable');
@@ -430,15 +442,16 @@ async function checkSession(sessionId, entry) {
         }
     }
     catch (error) {
+        const denied = error?.httpStatus === 403 && ['qr_poll', 'oauth_callback', 'login_buffer'].includes(error.wxStage);
         if (error?.wxStage === 'oauth_callback') {
             logCredentialFailure('微信授权兑换未完成', error);
-            retireQrSession(sessionId, entry);
         } else if (error?.wxStage === 'login_buffer') {
             logCredentialFailure('微信登录凭据兑换未完成', error);
-        } else if (error?.wxStage === 'qr_registration') {
-            retireQrSession(sessionId, entry);
         }
-        return { Success: false, definitive: ['oauth_callback', 'qr_registration'].includes(error?.wxStage),
+        const definitive = denied || ['oauth_callback', 'qr_registration'].includes(error?.wxStage);
+        if (definitive) retireQrSession(sessionId, entry);
+        return { Success: false, definitive,
+            ...(denied ? { wxStage: error.wxStage, httpStatus: 403 } : {}),
             Message: `检查登录状态失败: ${errorMessage(error)}` };
     }
 }
@@ -509,6 +522,7 @@ async function issueFarmCode(openid, options = {}) {
         }
         catch (issueError) {
             if (!supersededByGuard()) return { Success: false, superseded: true, Message: '请求已取消或被更新的扫码取代' };
+            if (issueError?.wxStage === 'node_discovery') throw issueError;
             const msg = errorMessage(issueError);
             if (refreshtoken && shouldRefreshWxCredentialForCodeError(msg)) {
                 try {
@@ -556,17 +570,19 @@ async function issueFarmCode(openid, options = {}) {
                         code = await wxLogin.issueCode({ loginBuffer }, TARGET_APP_ID);
                     } catch (error) {
                         const codeError = asRotatedCredentialError(error);
-                        codeError.wxStage = 'issue_code';
+                        if (codeError.wxStage !== 'node_discovery') codeError.wxStage = 'issue_code';
                         codeError.tokenRefreshSucceeded = true;
                         throw codeError;
                     }
                 }
                 catch (refreshError) {
                     const rotatedError = asRotatedCredentialError(refreshError);
-                    logCredentialFailure('wx code credential stage failed', rotatedError);
+                    const discoveryFailed = rotatedError.wxStage === 'node_discovery';
+                    if (!discoveryFailed) logCredentialFailure('wx code credential stage failed', rotatedError);
                     if (!supersededByGuard()) {
                         return { Success: false, superseded: true, Message: '请求已被更新的扫码取代' };
                     }
+                    if (discoveryFailed) throw rotatedError;
                     // token 刷新成功后凭证已滚动；即使换 loginBuffer 失败，也必须保存新 token。
                     if (account && (rotatedError.refreshtoken || rotatedError.accesstoken)
                         && typeof addOrUpdateAccount === 'function') {
@@ -620,6 +636,18 @@ async function issueFarmCode(openid, options = {}) {
         return { Success: true, Data: { code } };
     }
     catch (error) {
+        if (error?.wxStage === 'node_discovery') {
+            const diagnostic = nodeDiscoveryDiagnostic(error);
+            logger.warn('微信登录节点发现失败', diagnostic);
+            const { stage, httpStatus } = diagnostic;
+            if (httpStatus !== null) {
+                const Message = httpStatus === 403
+                    ? '微信登录节点查询被拒绝（HTTP 403）'
+                    : `微信登录节点查询失败（HTTP ${httpStatus}）`;
+                return { Success: false, definitive: false, Message, wxStage: stage, httpStatus };
+            }
+            return { Success: false, definitive: false, Message: '获取 Code 失败，微信登录节点发现遇到网络问题，请稍后重试' };
+        }
         logger.warn('wx code request failed', credentialFailureDiagnostic(error));
         return { Success: false, Message: `获取 Code 失败: ${humanizeWxCodeError(errorMessage(error))}` };
     }

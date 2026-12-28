@@ -454,27 +454,81 @@ function envelope(s, plain) {
     n.writeUInt32BE(b.length);
     return Buffer.concat([n, b]);
 }
-function asRecord(value) {
-    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
-}
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
+async function fetchDiscoveryResponse(signal, useProxy) {
+    const url = require("node:url").format({
+        protocol: "https:", hostname: "aedns.weixin.qq.com", pathname: "/cgi-bin/default/getdns",
+        query: { clientversion: 0, devicetype: "Windows", uin: 0, format: "json" }
+    });
+    const headers = { "User-Agent": "MicroMessenger Client" };
+    // Built-in fetch in some container runtimes ignores HTTPS_PROXY. Limit the
+    // proxy-aware adapter to this credential-free GET. It also honors NO_PROXY.
+    if (useProxy) {
+        const { status, data } = await require("axios").get(url, {
+            headers, signal, maxRedirects: 0, responseType: "stream", validateStatus: () => true
+        });
+        const ok = status >= 200 && status < 300;
+        if (!ok) data.destroy();
+        return { status, ok, json: () => require("node:stream/consumers").json(data) };
+    }
+    return fetch(url, { headers, signal, redirect: "manual" });
+}
+const NODE_DISCOVERY_TIMEOUT_MS = 3000;
+const PROXY_DISCOVERY_TIMEOUT_MS = 5000;
+const transientDiscoveryCodes = new Set(["EAI_AGAIN", "ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"]);
+function discoveryError(kind, failure, httpStatus) {
+    return Object.assign(new Error("WeChat node discovery failed"), {
+        wxStage: "node_discovery", discoveryKind: kind, discoveryFailure: failure, httpStatus
+    });
+}
+async function readDiscovery(kind) {
+    const useProxy = Boolean(process.env.https_proxy || process.env.HTTPS_PROXY);
+    const timeout = useProxy ? PROXY_DISCOVERY_TIMEOUT_MS : NODE_DISCOVERY_TIMEOUT_MS;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        let response;
+        try {
+            response = await fetchDiscoveryResponse(controller.signal, useProxy);
+            if (response.ok) return await response.json();
+        } catch (error) {
+            const timedOut = controller.signal.aborted;
+            const transient = transientDiscoveryCodes.has(error?.code ?? error?.cause?.code);
+            if (attempt === 0 && (timedOut || transient)) continue;
+            if (timedOut) throw discoveryError(kind, "timeout");
+            if (transient) throw discoveryError(kind, "transient_network");
+            throw discoveryError(kind, response && error instanceof SyntaxError ? "invalid_json" : "network");
+        } finally {
+            clearTimeout(timer);
+        }
+        controller.abort(); // Discard the unread non-success body.
+        throw discoveryError(kind, "http_status", response.status);
+    }
+}
+function isNamedRecord(value) {
+    return typeof value?.name === "string" && value.name.length > 0;
+}
 async function targets(kind) {
-    const r = await fetch("http://aedns.weixin.qq.com/cgi-bin/default/getdns?clientversion=0&devicetype=Windows&uin=0&format=json", { headers: { "User-Agent": "MicroMessenger Client" } });
-    const data = await r.json();
-    const dns = asRecord(asRecord(data).dns);
-    const domainList = Array.isArray(dns.domainlist) ? dns.domainlist.map(asRecord) : [];
+    const data = await readDiscovery(kind);
+    const domainList = data?.dns?.domainlist;
+    if (!Array.isArray(domainList) || !domainList.every(isNamedRecord))
+        throw discoveryError(kind, "invalid_structure");
     const item = domainList.find((entry) => entry.name === (kind === "long" ? "longcloud.weixin.com" : "shortcloud.weixin.com"));
     const proto = kind === "long" ? "mmtlsovertcp" : "http";
-    const protocolList = Array.isArray(item?.protocollist) ? item.protocollist.map(asRecord) : [];
-    const portList = protocolList.find((entry) => entry.name === proto)?.portlist;
-    const ports = Array.isArray(portList) ? portList.filter((port) => typeof port === "number") : [];
+    const protocolList = item ? item.protocollist : [];
+    const ipList = item ? item.iplist : [];
+    if (!Array.isArray(protocolList) || !protocolList.every(isNamedRecord)
+        || !Array.isArray(ipList) || !ipList.every((entry) => typeof entry?.ip === "string" && net.isIP(entry.ip)))
+        throw discoveryError(kind, "invalid_structure");
+    const protocol = protocolList.find((entry) => entry.name === proto);
+    const ports = protocol ? protocol.portlist : [];
+    if (!Array.isArray(ports) || !ports.every((port) => Number.isInteger(port) && port > 0 && port <= 65535))
+        throw discoveryError(kind, "invalid_structure");
     // 端口排序：8080/443/5000 优先（服务器响应快，失败也立即拒绝），80 最后（最常挂起到 read timeout）
     const orderedPorts = [8080, 443, 5000, 80].filter((p) => ports.includes(p));
-    const ipList = Array.isArray(item?.iplist) ? item.iplist.map(asRecord) : [];
-    const ips = ipList.map((entry) => entry.ip).filter((ip) => typeof ip === "string" && ip.length > 0);
-    const out = ips.flatMap((ip) => orderedPorts.map((port) => ({ ip, port })));
+    const out = ipList.flatMap(({ ip }) => orderedPorts.map((port) => ({ ip, port })));
     return out.length ? out : [{ ip: kind === "long" ? "180.153.202.85" : "120.241.131.173", port: kind === "long" ? 8080 : 80 }];
 }
 async function getNativeWxLoginCode(loginBuffer, appId) {
