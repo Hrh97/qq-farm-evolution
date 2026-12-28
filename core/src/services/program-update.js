@@ -18,6 +18,7 @@ const ROOT = path.resolve(__dirname, '../../..');
 const STATE = 'program-update.json';
 const LOCK = 'program-update-lock';
 const checks = new Map();
+const NOTES_TTL = 10 * 60 * 1000;
 const ACTIVE = new Set(['queued', 'fetching', 'dependencies', 'validating', 'overlay', 'preparing', 'applying']);
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -33,11 +34,12 @@ function identityLive(pid, expected) {
         && aliveNonZombie(pid, expected);
 }
 function lockHeld(dataDir) { return fs.existsSync(path.join(dataDir, LOCK)); }
-function acquire(dataDir, runId) {
+function acquire(dataDir, runId, managed) {
     const lock = path.join(dataDir, LOCK);
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     try { fs.mkdirSync(lock, { mode: 0o700 }); } catch { throw new Error('update_busy'); }
-    put(path.join(lock, 'owner.json'), { runId, pid: process.pid, starttime: starttime(process.pid), host: os.hostname() });
+    const identity = managed ? { manager: process.ppid } : { starttime: starttime(process.pid) };
+    put(path.join(lock, 'owner.json'), { runId, pid: process.pid, ...identity, host: os.hostname() });
 }
 function release(dataDir, runId) {
     const lock = path.join(dataDir, LOCK);
@@ -48,6 +50,9 @@ function assertTrustedOrigin(root) {
     let origin;
     try { origin = cp.execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
     catch { throw new Error('no_git_update_source'); }
+    assertOfficialUrl(origin);
+}
+function assertOfficialUrl(origin) {
     // Compare the effective fetch URL after Git's insteadOf rules. Only the
     // official host/repository may supply an install, including SSH URL syntax.
     const match = /^(?:https:\/\/github\.com(?::443)?\/|ssh:\/\/git@github\.com(?::22)?\/|git@github\.com:)([a-z0-9-]+\/[a-z0-9-]+)(?:\.git)?\/?$/i.exec(origin);
@@ -112,9 +117,13 @@ function safeState(dataDir = getDataDir(), root = ROOT) {
     // status shown to a user always describes this actual running source root.
     const staleCheck = ['idle', 'current', 'available', 'applied'].includes(s.phase) && s.currentCommit && s.currentCommit !== running;
     return { phase: staleCheck ? 'idle' : s.phase, runId: s.runId || '', currentCommit: running, targetCommit: staleCheck ? '' : s.targetCommit || '',
-        updatedAt: staleCheck ? 0 : s.updatedAt || 0, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: !staleCheck && s.phase === 'applied' && s.connectionPreserved === true, source: 'origin/main' };
+        updatedAt: staleCheck ? 0 : s.updatedAt || 0, failure: s.failure, latestVersion: staleCheck ? null : s.latestVersion || null, reason: staleCheck ? '程序版本已变化，请重新检查上游新版本。' : s.reason || '', connectionPreserved: !staleCheck && s.phase === 'applied' && s.connectionPreserved === true, source: 'origin/main',
+        ...(!staleCheck && s.phase === 'available' && s.releaseNotes?.expiresAt > Date.now() && { releaseNotes: s.releaseNotes }) };
 }
 function currentCommit(root = ROOT) { return cp.execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
+function currentCommitOrEmpty(root) {
+    try { return currentCommit(root); } catch { return ''; }
+}
 function remoteHeadAsync(root) {
     return new Promise((resolve, reject) => cp.execFile('git', ['ls-remote', 'origin', 'refs/heads/main'],
         { cwd: root, timeout: 30000, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (error, stdout) => {
@@ -134,27 +143,90 @@ async function publishedRelease() {
         return versions.parseVersion(JSON.stringify({ version: release.tag_name.slice(1) }));
     } catch { throw new Error('remote_unreadable'); }
 }
+async function publishedChangelog(version) {
+    if (!versions.stableVersion(version)) return null;
+    const endpoint = formatUrl({ protocol: 'https:', hostname: 'raw.githubusercontent.com',
+        pathname: `/${OFFICIAL_PROJECT}/refs/tags/v${version}/docs/CHANGELOG.md` });
+    const response = await fetch(endpoint, { redirect: 'error', signal: AbortSignal.timeout(10000) });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    try {
+        const chunks = [];
+        let size = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return Buffer.concat(chunks, size).toString('utf8');
+            size += value.byteLength;
+            if (size > versions.CHANGELOG_LIMIT) {
+                void reader.cancel().catch(() => {});
+                return null;
+            }
+            chunks.push(value);
+        }
+    } finally { reader.releaseLock(); }
+}
+async function readReleaseNotes({ currentVersion, latestVersion, currentCommit, targetCommit }, readChangelog) {
+    if (!versions.isNewer(currentVersion, latestVersion)) return null;
+    try {
+        const source = await readChangelog();
+        const markdown = source && versions.selectChangelog(source, currentVersion, latestVersion);
+        return markdown ? { markdown, currentVersion, latestVersion, currentCommit, targetCommit, expiresAt: Date.now() + NOTES_TTL } : null;
+    } catch { return null; }
+}
 async function check({ root = ROOT, dataDir = getDataDir(), readRemoteHead = remoteHeadAsync, readTargetVersion = versions.targetVersion,
     readPublishedVersion = publishedRelease } = {}) {
     try { assertTrustedOrigin(root); } catch (error) {
         if (!['untrusted_update_source', 'no_git_update_source'].includes(error.message)) throw error;
-        return { phase: 'manual', latestVersion: await readPublishedVersion() };
+        const currentVersion = versions.installedVersion(root);
+        const running = currentCommitOrEmpty(root);
+        const latestVersion = await readPublishedVersion();
+        const state = { phase: 'manual', latestVersion };
+        // Only the official latest release lookup can authorize a tag read.
+        if (readPublishedVersion !== publishedRelease || !versions.isNewer(currentVersion, latestVersion)) return state;
+        const target = { currentVersion, latestVersion, currentCommit: running, targetCommit: `v${latestVersion}` };
+        const releaseNotes = await readReleaseNotes(target, () => publishedChangelog(latestVersion));
+        return releaseNotes ? { ...state, currentCommit: running, targetCommit: target.targetCommit, releaseNotes } : state;
     }
     const status = safeState(dataDir, root);
     if (ACTIVE.has(status.phase)) return status;
     const key = path.resolve(dataDir);
     const token = Symbol('check'); checks.set(key, token);
-    const snapshot = () => { try { return fs.readFileSync(path.join(dataDir, STATE), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-    const original = snapshot();
-    const changed = () => checks.get(key) !== token || snapshot() !== original;
+    const file = path.join(dataDir, STATE);
+    const snapshot = () => { try { return fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
     try {
+        let original = snapshot();
+        if (original) {
+            const previous = JSON.parse(original);
+            if (previous.phase === 'available' && previous.releaseNotes) {
+                delete previous.releaseNotes;
+                if (snapshot() !== original) return safeState(dataDir, root);
+                put(file, previous);
+                original = snapshot();
+            }
+        }
+        const changed = () => checks.get(key) !== token || snapshot() !== original;
         const targetCommit = await readRemoteHead(root);
         if (changed()) return safeState(dataDir, root);
         const latestVersion = await readTargetVersion(root, targetCommit);
         versions.parseVersion(JSON.stringify({ version: latestVersion }));
         if (changed()) return safeState(dataDir, root);
-        const s = { phase: targetCommit === currentCommit(root) ? 'current' : 'available', currentCommit: currentCommit(root), targetCommit, latestVersion, updatedAt: Date.now() };
-        put(path.join(dataDir, STATE), s);
+        const running = currentCommit(root);
+        let available = targetCommit !== running;
+        let displayVersion = latestVersion;
+        if (available && require('../runtime/portable-update-client').managed()) {
+            available = await require('./portable-release').checkRelease(root, targetCommit, latestVersion);
+            if (!available) displayVersion = versions.installedVersion(root);
+            if (changed() || currentCommit(root) !== running) return safeState(dataDir, root);
+        }
+        const s = { phase: available ? 'available' : 'current', currentCommit: running, targetCommit,
+            latestVersion: displayVersion, updatedAt: Date.now() };
+        const currentVersion = versions.installedVersion(root);
+        if (available && /^[a-f0-9]{40}$/.test(targetCommit) && versions.isNewer(currentVersion, latestVersion)) {
+            const releaseNotes = await readReleaseNotes({ ...s, currentVersion }, () => versions.targetChangelog(root, targetCommit));
+            if (changed() || currentCommit(root) !== running) return safeState(dataDir, root);
+            if (releaseNotes) s.releaseNotes = releaseNotes;
+        }
+        put(file, s);
         return safeState(dataDir, root);
     } finally { if (checks.get(key) === token) checks.delete(key); }
 }
@@ -163,10 +235,38 @@ function publicState({ dataDir = getDataDir(), root = ROOT, state } = {}) {
     const currentVersion = versions.installedVersion(root);
     let latestVersion = null;
     try { latestVersion = versions.parseVersion(JSON.stringify({ version: status.latestVersion })); } catch {}
+    const notes = status.releaseNotes;
+    let showNotes = typeof notes?.markdown === 'string' && notes.markdown.length > 0
+        && Buffer.byteLength(notes.markdown) <= versions.CHANGELOG_LIMIT && notes.expiresAt > Date.now()
+        && notes.currentVersion === currentVersion && notes.latestVersion === latestVersion
+        && versions.isNewer(currentVersion, latestVersion)
+        && notes.currentCommit === status.currentCommit && notes.targetCommit === status.targetCommit
+        && ((status.phase === 'available' && status.targetCommit !== status.currentCommit)
+            || (status.phase === 'manual' && status.targetCommit === `v${latestVersion}`))
+        && notes.currentCommit === currentCommitOrEmpty(root);
+    if (showNotes && status.phase === 'available') {
+        try { assertTrustedOrigin(root); } catch { showNotes = false; }
+    }
     const messages = { manual: currentVersion === latestVersion ? '本机版本与官方发布版一致。' : '本部署可查看官方发布版本，请按原安装方式更新。', current: '已是最新版本', applied: '更新完成', failed: '更新未完成，请查看运行日志后重试。',
         interrupted: '更新已中断，请重新检查。', unavailable: '当前部署方式不支持后台更新，请按原部署方式更新。' };
+    if (status.phase === 'failed' && status.failure) {
+        const details = new Map([
+            ['remote_unreadable', '无法从 Git 确认或下载发布版本。请检查网络后重新检查版本。'],
+            ['release_git_failed', 'Git 仓库校验失败。请检查本地提交历史、Git 版本和目录权限。'],
+            ['worktree_create_failed', 'Git 无法创建新版工作目录。请检查磁盘空间和目录写入权限。'],
+            ['release_path_invalid', '更新目录校验失败。请核对源码、数据目录和符号链接。'],
+            ['release_identity_changed', '源码或构建文件已变化，请核对本地修改后重新检查版本。'],
+            ['worktree_dirty', '检测到源码有本地修改。请保留改动并核对后再更新。'],
+            ['frontend_build_failed', '新版面板构建失败。请检查 Node.js 版本和磁盘空间，再重新检查版本。'],
+            ['dependency_install_failed', '新版依赖安装失败。请检查网络和磁盘空间后再试。'],
+            ['pnpm_unavailable', '未找到可用的 pnpm，请按源码部署说明安装项目指定版本。'],
+            ['child_rejected', '当前账号或进程状态无法安全交接。请检查账号连接，再重新检查版本。'],
+            ['upstream_changed_check_again', '上游版本或发布标签已变化，请重新检查版本。'],
+        ]);
+        messages.failed = details.get(status.failure) || messages.failed;
+    }
     return { phase: currentVersion ? status.phase : 'unavailable', currentVersion,
-        latestVersion,
+        latestVersion, ...(showNotes && { releaseNotes: { markdown: notes.markdown, expiresAt: notes.expiresAt } }),
         ...(status.phase === 'manual' && { releasePage: formatUrl({protocol: 'https:', hostname: 'github.com', pathname: `/${OFFICIAL_PROJECT}/releases/latest`}) }),
         updateAvailable: !!currentVersion && !!latestVersion && status.phase === 'available' && !!status.targetCommit && status.targetCommit !== status.currentCommit,
         updatedAt: status.updatedAt || 0, message: currentVersion ? messages[status.phase] || '' : messages.unavailable };
@@ -237,14 +337,29 @@ function begin({ wxRestart, root = ROOT, dataDir = getDataDir(), spawn = cp.spaw
     let versionReady = false;
     try { versionReady = !!versions.parseVersion(JSON.stringify({ version: previous.latestVersion })); } catch {}
     if (!versionReady || previous.phase !== 'available' || previous.currentCommit !== currentCommit(root)) throw new Error('check_update_first');
-    const runId = `program-${Date.now()}-${crypto.randomUUID()}`;
-    acquire(dataDir, runId);
+    const panel = require('../runtime/portable-update-client');
+    if (panel.managed() && !panel.available()) throw new Error('manager_starting');
+    const managed = panel.available() && ownerPid === process.pid && root === ROOT && !sourceCommit && !publishedTarget;
+    const runId = managed ? crypto.randomUUID() : `program-${Date.now()}-${crypto.randomUUID()}`;
+    acquire(dataDir, runId, managed);
     try {
         if (busyEvolution(dataDir, sourceCommit === previous.targetCommit ? sourceCommit : '')) throw new Error('evolution_busy');
+        if (managed) {
+            const request = { phase: 'queued', portable: true, runId, updatedAt: Date.now(),
+                currentCommit: previous.currentCommit, targetCommit: previous.targetCommit, latestVersion: previous.latestVersion };
+            put(path.join(dataDir, STATE), request);
+            try { panel.install(request); }
+            catch (err) {
+                put(path.join(dataDir, STATE), { ...request, phase: 'interrupted' });
+                throw err;
+            }
+            return request;
+        }
         const tmuxTarget = resolvePane(ownerPid);
         const artifactsRoot = path.join(resolveKnowledgeDir({ dataDir }), 'program-updates', runId);
         fs.mkdirSync(artifactsRoot, { recursive: true, mode: 0o700 });
-        const state = { version: 1, ...previous, phase: 'queued', restartIpc: supportsWxRestart(wxRestart), runId, root, dataDir, artifactsRoot, tmuxTarget, sourceCommit: sourceCommit === previous.targetCommit ? sourceCommit : '',
+        const { releaseNotes: _releaseNotes, ...checked } = previous;
+        const state = { version: 1, ...checked, phase: 'queued', restartIpc: supportsWxRestart(wxRestart), runId, root, dataDir, artifactsRoot, tmuxTarget, sourceCommit: sourceCommit === previous.targetCommit ? sourceCommit : '',
             workerPid: process.pid, workerStarttime: starttime(process.pid), workerHost: os.hostname(),
             botPid: ownerPid, botStarttime: starttime(ownerPid), adminPort: Number(process.env.ADMIN_PORT) || 3007, updatedAt: Date.now() };
         put(path.join(dataDir, STATE), state);
@@ -427,4 +542,4 @@ function restoreSharedProof(dataDir, state) {
         else put(path.join(dataDir, name), JSON.parse(previous[name]));
     }
 }
-module.exports = { upgradeOwnerDispatcher, prepareDependencies, publicState, validationEnv, offlineEnv, restoreSharedProof, check, begin, safeState, runWorker, lockHeld, assertTrustedOrigin, assertCandidate, starttime, put, read, makeExecutor, linkDependencies };
+module.exports = { upgradeOwnerDispatcher, prepareDependencies, publicState, validationEnv, offlineEnv, restoreSharedProof, check, begin, safeState, runWorker, lockHeld, assertTrustedOrigin, assertOfficialUrl, assertCandidate, starttime, put, read, makeExecutor, linkDependencies };

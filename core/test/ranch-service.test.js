@@ -22,7 +22,7 @@ process.env.FARM_PRIVATE_CONFIG_FILE = fixturePath('private-config.json');
 process.env.FARM_LOG_DIR = fixturePath('logs');
 process.env.FARM_SESSION_LOG_DIR = fixturePath('session-logs');
 const codec = require('../src/services/ranch-codec');
-const { encode, decode } = require('../src/runtime/session-codec');
+const { pack, unpack, encode, decode } = require('../src/runtime/session-codec');
 const { createRanchService, STEAL_VISIT_CALLS } = require('../src/services/ranch-service');
 const { metadata: { facilities: facilityConfigs } } = require('../src/services/ranch-model');
 const { createGameSceneCoordinator, sceneAdmission } = require('../src/runtime/game-scene-coordinator');
@@ -127,6 +127,8 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           f.friendRanches[0].hazards.push(hazard);
           const op = f.opTimes.find(x => x.op_id === '11003');
           reply = { actual_count: '1', remaining_times: String(Number(op.remaining_times) - 1), hazards: [hazard], rewards: [] };
+        } else if (method === 'BatchClaimTaskReward') {
+          reply = await f.claimTasks(request);
         } else if (method === 'ClientReportProgress') {
           assert.deepEqual(request, { task_id: '300008', progress: '1' });
           f.tasks.find(task => task.id === request.task_id).progress = request.progress;
@@ -162,6 +164,7 @@ function fixture(upgrade = false, initialTime = 1800000000000) {
           if (!f.skipMarketCredit) f.cubs.set(good.item_id, (f.cubs.get(good.item_id) || 0) + reward);
           reply = { card: good, awards: [{ id: good.item_id, count: String(reward) }] };
         } else if (method === 'BuyGoods') {
+          if (f.onBuy) await f.onBuy(request);
           const good = f.goods().find(row => row.id === request.goods_id);
           const count = Number(request.num);
           const cost = Number(request.price) * count;
@@ -1153,6 +1156,89 @@ test('automatic sale uses each giant product stack and its current pinecone pric
   f.advance(300001);
   assert.equal((await f.service.automate()).data.skipped, true);
   assert.equal(f.writes, 1);
+});
+
+test('自动出售重开后跳过原待核批次，用剩余库存保留鸡蛋任务缺口', async () => {
+  const f = fixture();
+  f.realScene = true;
+  const held = saleStack('101', '1060001', 3);
+  f.products.push(held);
+  await setOnlyAutomation(f, { sellProducts: true });
+  f.timeout();
+  const lost = (await f.service.automate()).data;
+  assert.equal(lost.outcome, 'unknown');
+  f.timeout(false);
+  f.advance(121000);
+  await f.service.getState('tasks');
+  assert.equal((await f.service.getOperation(lost.id)).data.outcome, 'replanned');
+  f.service = f.make();
+  f.advance(301000);
+  assert.equal((await f.service.automate()).data.skipped, true);
+  assert.equal(f.writes, 1);
+
+  const other = fixture();
+  other.reconnect(43);
+  other.products.push({ ...held });
+  await setOnlyAutomation(other, { sellProducts: true });
+  assert.equal((await other.service.automate()).data.outcome, 'confirmed');
+
+  f.tasks.push({ id: '300006', desc: '出售鸡蛋', progress: '1', total_progress: '3', task_type: 4, is_unlocked: true });
+  const fresh = saleStack('102', '1060001', 5, { show: { sells: [{ id: '1008', count: '7' }] } });
+  const locked = saleStack('103', '1060002', 6, { is_locked: true });
+  f.products.push(fresh, locked);
+  assert.equal((await f.service.prepare('sell', { all: true })).code, 'RANCH_TARGET_HELD');
+  f.advance(301000);
+  const resumed = await f.service.automate();
+  assert.equal(resumed.data?.outcome, 'confirmed', JSON.stringify(resumed));
+  assert.deepEqual(f.products.map(row => row.count), ['3', '2', '6']);
+  assert.equal(resumed.data.dailyEarnings.amounts['1008'], '21');
+  assert.equal((await f.make().execute(lost.id)).data.outcome, 'replanned');
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 2);
+
+  // The egg task can also use the independent stack for its remaining two eggs.
+  await setOnlyAutomation(f, { sellProducts: false, eggSale: true });
+  f.service = f.make();
+  f.beforeWrite(() => { f.tasks[0].progress = '3'; });
+  const taskSale = await f.service.automate();
+  assert.equal(taskSale.data?.outcome, 'confirmed', JSON.stringify(taskSale));
+  assert.deepEqual(f.products.map(row => row.count), ['3', '0', '6']);
+  assert.equal(f.calls.filter(method => method === 'Sell').length, 3);
+});
+
+test('自动出售重新核对报价，编码期间新增的防重也会阻止发送', async t => {
+  const f = fixture();
+  f.realScene = true;
+  const stack = saleStack('101', '1060002', 3);
+  f.products.push(stack);
+  await setOnlyAutomation(f, { sellProducts: true });
+  const quote = async () => {
+    const { SLOTS } = require('../src/services/ranch-policy');
+    const { data: { revision } } = await f.service.getAutomation();
+    const preview = await f.service.prepare('sell', { autoProducts: true }, revision, SLOTS.findIndex(slot => slot.key === 'sellProducts'));
+    assert.ok(preview.ok, preview.error);
+    return preview.data.id;
+  };
+  const stale = await quote();
+  stack.show.sells[0].count = '9';
+  assert.equal((await f.service.execute(stale)).code, 'RANCH_STATE_CHANGED');
+  const fresh = await quote();
+  const store = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+  (store.autoOperationHolds ||= {}).other = { owner: '43', action: 'sell', keys: ['101'], limits: { 101: '0' } };
+  fs.writeFileSync(f.file, JSON.stringify(store));
+  const encode = codec.encode;
+  t.mock.method(codec, 'encode', (name, payload) => {
+    const bytes = encode(name, payload);
+    if (name === codec.ROUTES.sell.request) {
+      const ledger = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+      ledger.autoOperationHolds.own = { owner: '42', action: 'sell', keys: ['101'], limits: { 101: '0' } };
+      fs.writeFileSync(f.file, JSON.stringify(ledger));
+    }
+    return bytes;
+  });
+  assert.equal((await f.service.execute(fresh)).data.outcome, 'not_sent');
+  assert.equal(f.calls.includes('Sell'), false);
+  assert.equal(stack.count, '3');
+  assert.equal((await f.make().getAutomation()).data.usage['sell:1060002'], '0');
 });
 
 test('manual confirmation owns sales and a confirmed harvest schedules an earlier product sale', async () => {
@@ -2191,6 +2277,88 @@ test('a bridged queue rejection refunds the write reservation, while a bridged t
   assert.equal((await replacement.execute(second.data.id)).data.outcome, 'unknown');
   assert.equal((await replacement.getAutomation()).data.usage['buy:1007'], '10');
   assert.equal(f.writes, 1);
+});
+
+test('商城明确拒绝退回本单额度，重开可继续出售并按新报价购入', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.facilities[0] = stockRoom('11', 1, 4);
+  await setOnlyAutomation(f, { buyEnabled: true, goodsId: '10002', currencyDailyLimit: 22, sellProducts: true });
+  const prepare = async () => {
+    const { data: { revision } } = await f.service.getAutomation();
+    const quote = await f.service.prepare('buy', { shopId: '5', goodsId: '10002', count: 1 }, revision);
+    assert.ok(quote.ok, quote.error);
+    return quote.data.id;
+  };
+  assert.equal((await f.service.execute(await prepare())).data.outcome, 'confirmed');
+  const id = await prepare();
+  f.onBuy = () => { throw decode(encode(Object.assign(new Error('synthetic decline'), {
+    isServerBusinessError: true, serverErrorCode: 104,
+  }))); };
+  const rejected = await f.service.execute(id);
+  assert.equal(rejected.data?.outcome, 'rejected', JSON.stringify(rejected));
+  assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+  assert.equal(f.cubs.get('60001'), 1);
+  delete f.onBuy;
+  f.service = f.make();
+  assert.equal((await f.service.getOperation(id)).data.outcome, 'rejected');
+  assert.equal((await f.service.execute(id)).data.replayed, true);
+  f.products.push(saleStack('101', '1060002', 3));
+  f.price(12);
+  const settled = [];
+  for (let i = 0; i < 8 && settled.length < 2; i++) {
+    f.advance(31000);
+    const result = (await f.service.automate()).data;
+    if (result?.outcome === 'confirmed') settled.push(result.action);
+  }
+  assert.deepEqual(settled.sort(), ['buy', 'sell']);
+  assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '22');
+  assert.equal(f.cubs.get('60001'), 2);
+  assert.equal(f.calls.filter(method => method === 'BuyGoods').length, 3);
+});
+
+test('商城超时、连接变化、旧会话和冲突标记的拒绝保留预占及未知单防重', async () => {
+  const refused = { isServerBusinessError: true, serverErrorCode: 104 };
+  const failureCases = [
+    { status: 504 },
+    { code: 'LOCAL_REQUEST_TIMEOUT' },
+    { code: 'SESSION_CONNECTION_CHANGED' },
+    { isServerBusinessError: true },
+    { ...refused, unknown: true },
+    { ...refused, status: 504 },
+    { ...refused, outcome: 'not_sent' },
+    { ...refused, isGovernedRejection: true, governedReason: 'budget_method' },
+    { ...refused, code: 'LOCAL_REQUEST_TIMEOUT' },
+    { isGovernedRejection: true, governedReason: 'budget_method', statusCode: 504 },
+    { isLocalRequestRejection: true, status: 504 },
+  ];
+  const variants = failureCases.flatMap(flags => [[flags, error => error], [flags, error => decode(encode(error))]]);
+  variants.push([refused, error => {
+    const packet = pack(error);
+    const node = packet.nodes[packet.root.ref];
+    node.entries = node.entries.filter(([key]) => key !== 'unknown');
+    return unpack(packet);
+  }]);
+  for (const [flags, transport] of variants) {
+    const f = fixture();
+    f.realScene = true;
+    f.facilities[0] = stockRoom('11', 1, 4);
+    await setOnlyAutomation(f, { buyEnabled: true, goodsId: '10002', currencyDailyLimit: 10, sellProducts: true });
+    f.onBuy = () => { throw transport(Object.assign(new Error('synthetic failure'), flags)); };
+    const { data: { revision } } = await f.service.getAutomation();
+    const quote = await f.service.prepare('buy', { shopId: '5', goodsId: '10002', count: 1 }, revision);
+    assert.ok(quote.ok, quote.error);
+    const result = await f.service.execute(quote.data.id);
+    assert.equal(result.data?.outcome, 'unknown', JSON.stringify({ flags, result }));
+    const id = result.data.id;
+    f.service = f.make();
+    assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+    assert.equal((await f.service.execute(id)).data.replayed, true);
+    f.products.push(saleStack('101', '1060002', 3));
+    await f.service.automate();
+    assert.equal(f.writes, 1);
+    assert.equal((await f.service.getAutomation()).data.usage['buy:1007'], '10');
+  }
 });
 test('place subtracts exact inventory reserve before imposing batch and capacity limits', () => {
   const { DEFAULT_POLICY, chooseAction } = require('../src/services/ranch-policy');
@@ -5486,4 +5654,156 @@ test('静默期多个幼崽均有库存时只从背包选择，保留数量和�
   await f.service.automate('quiet');
   assert.equal(f.writes, 1);
   assert.equal(f.calls.includes('ShopInfo'), false);
+});
+
+
+function claimableTask(id) {
+  return { id, task_type: 5, is_unlocked: true, total_progress: '1', progress: '1',
+    rewards: [{ id: '1007', count: '1' }] };
+}
+
+for (const mode of ['complete', 'omitted', 'missing target', 'unclaimed', 'duplicate', 'read failed',
+  'read unclaimed', 'read missing target', 'reward mismatch', 'read reward mismatch', 'read omitted rewards',
+  'bag failed', 'connection', 'account', 'day']) {
+  test(`牧场领取任务的回执核验：${mode}`, async () => {
+    const f = fixture();
+    f.realScene = true;
+    f.tasks.push(claimableTask('81'), claimableTask('82'));
+    const fresh = ['omitted', 'missing target', 'read failed', 'read unclaimed', 'read missing target', 'read reward mismatch', 'read omitted rewards',
+      'bag failed', 'connection', 'account', 'day'].includes(mode);
+    const confirmed = ['complete', 'omitted', 'missing target', 'read omitted rewards', 'bag failed'].includes(mode);
+    f.claimTasks = ({ ids, do_shared }) => {
+      assert.deepEqual(ids, ['81', '82']);
+      assert.equal(do_shared, false);
+      const claimed = f.tasks.map(task => ({ ...task, is_claimed: true }));
+      f.tasks.splice(0, 2, ...claimed);
+      const result = { items: [{ id: '1007', count: mode === 'reward mismatch' ? '1' : '2' }] };
+      if (mode === 'complete' || mode === 'reward mismatch') result.task_info = { daily_tasks: claimed };
+      if (mode === 'missing target') result.task_info = { daily_tasks: claimed.slice(0, 1) };
+      if (mode === 'unclaimed') result.task_info = { daily_tasks: [{ ...claimed[0], is_claimed: false }] };
+      if (mode === 'duplicate') result.task_info = { daily_tasks: [claimed[0], { ...claimed[0], is_claimed: false }] };
+      f.onRead = method => {
+        if (method === 'GetBag' && mode === 'bag failed') throw new Error('synthetic GetBag failure');
+        if (method !== 'TaskInfo') return;
+        if (mode === 'read failed') throw new Error('synthetic TaskInfo failure');
+        if (mode === 'read unclaimed') f.tasks[1].is_claimed = false;
+        if (mode === 'read missing target') f.tasks.pop();
+        if (mode === 'read reward mismatch') f.tasks[1].rewards = [{ id: '1007', count: '2' }];
+        if (mode === 'read omitted rewards') delete f.tasks[1].rewards;
+        if (mode === 'connection') f.reconnect();
+        if (mode === 'account') f.reconnect(43);
+        if (mode === 'day') f.advance(86400000);
+      };
+      return result;
+    };
+    const quote = await f.service.prepare('claimTasks', { all: true });
+    assert.ok(quote.ok, quote.error);
+    const result = await f.service.execute(quote.data.id);
+    assert.equal(result.data?.outcome, confirmed ? 'confirmed' : 'unknown', result.error);
+    assert.equal(result.data?.completed, confirmed ? 2 : 0);
+    if (confirmed) {
+      assert.equal(result.data.rewards[0].count, '2');
+      if (mode === 'bag failed') assert.equal(result.data.refreshRequired, true);
+      else assert.deepEqual(result.data.snapshot.tasks.map(row => row.claimed), [true, true]);
+    } else assert.equal(result.data?.rewards?.length || 0, 0);
+    const after = f.calls.slice(f.calls.indexOf('BatchClaimTaskReward') + 1);
+    assert.equal(after.filter(method => method === 'TaskInfo').length, fresh ? 1 : 0);
+    assert.ok(after.filter(method => method !== 'PlayerSceneLogin').length <= 2);
+    // A retired connection cannot be used even to restore the scene.
+    if (mode === 'connection' || mode === 'account') assert.deepEqual(after, ['TaskInfo']);
+    else assert.equal(after.at(-1), 'PlayerSceneLogin');
+    await f.make().execute(quote.data.id);
+    assert.equal(f.writes, 1);
+  });
+}
+
+test('牧场自动领取跳过同账号待核任务，重开后可领另一条且不重发已领目标', async () => {
+  const f = fixture();
+  f.realScene = true;
+  await setOnlyAutomation(f, { tasks: true });
+  f.tasks.push(claimableTask('81'));
+  const batches = [];
+  f.claimTasks = ({ ids }) => {
+    batches.push(ids);
+    if (ids.includes('81')) return { items: [{ id: '1007', count: '1' }] };
+    f.tasks[1].is_claimed = true;
+    return { items: [{ id: '1007', count: '1' }] };
+  };
+  const first = await f.service.automate();
+  assert.equal(first.data?.outcome, 'unknown');
+  f.tasks.push(claimableTask('82'));
+  f.service = f.make();
+  for (let i = 0; i < 6 && f.writes < 2; i++) {
+    f.advance(61000);
+    await f.service.automate();
+  }
+  assert.deepEqual(batches, [['81'], ['82']]);
+  f.advance(61000);
+  await f.service.automate();
+  assert.equal(f.writes, 2);
+});
+
+
+test('牧场手动领取未知时保留每日和成长目标，重连同日不重放，次日只恢复每日任务', async () => {
+  const f = fixture();
+  f.realScene = true;
+  f.tasks.push(claimableTask('81'), { ...claimableTask('82'), task_type: 4 });
+  const batches = [];
+  f.claimTasks = ({ ids }) => {
+    batches.push(ids);
+    if (batches.length === 1) return { items: [{ id: '1007', count: '2' }] };
+    f.tasks[0].is_claimed = true;
+    return { items: [{ id: '1007', count: '1' }] };
+  };
+  const quote = await f.service.prepare('claimTasks', { taskIds: ['81', '82'] });
+  assert.ok(quote.ok, quote.error);
+  assert.equal((await f.service.execute(quote.data.id)).data.outcome, 'unknown');
+  f.reconnect();
+  f.service = f.make();
+  await setOnlyAutomation(f, { tasks: true });
+  for (let i = 0; i < 3; i++) {
+    f.advance(61000);
+    await f.service.automate();
+  }
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.execute(quote.data.id)).data.replayed, true);
+  const holds = () => Object.values(JSON.parse(fs.readFileSync(f.file)).autoOperationHolds).flatMap(hold => hold.keys).sort();
+  assert.deepEqual(holds(), ['81', '82']);
+  assert.ok((await f.service.prepare('harvest', { all: true })).ok);
+  f.advance(86400000);
+  for (let i = 0; i < 3 && f.writes < 2; i++) {
+    f.advance(61000);
+    await f.service.automate();
+  }
+  assert.deepEqual(batches, [['81', '82'], ['81']]);
+  assert.deepEqual(holds(), ['82']);
+});
+
+test('牧场待核任务已有目标防重时，静默继续收获、背包供草和补栏', async () => {
+  const f = quietRanch();
+  f.quiet = false;
+  f.grass(7);
+  f.cubs.set('60001', 1);
+  f.tasks.push(claimableTask('81'));
+  f.claimTasks = () => ({ items: [{ id: '1007', count: '1' }] });
+  await setOnlyAutomation(f, { tasks: true, harvest: true, smartFeed: true, stockCoop: true });
+  const quote = await f.service.prepare('claimTasks', { taskIds: ['81'] });
+  assert.equal((await f.service.execute(quote.data.id)).data.outcome, 'unknown');
+
+  f.quiet = true;
+  f.service = f.make();
+  f.calls.length = 0;
+  assert.ok(Number.isFinite(f.service.schedule().quietAt));
+  const actions = [];
+  for (let turn = 0; turn < 3; turn++) {
+    const result = await f.service.automate('quiet');
+    assert.equal(result.data?.outcome, 'confirmed', result.error);
+    actions.push(result.data.action);
+    if (result.data.action === 'harvest') f.facilities[0].ranch.animals[0].can_harvest = false;
+    f.advance(16000);
+  }
+  assert.deepEqual(actions.sort(), ['addGrass', 'harvest', 'place']);
+  assert.deepEqual([...new Set(f.calls)].sort(), ['AddFeed', 'AllCells', 'GetBag', 'HarvestRanch', 'PlaceAnimal', 'PlayerSceneLogin']);
+  assert.equal((await f.service.execute(quote.data.id)).data.replayed, true);
+  assert.equal(f.writes, 4);
 });
