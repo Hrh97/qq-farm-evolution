@@ -2015,7 +2015,7 @@ async function handleApiCall(msg) {
                 result = await require('../services/farm-land-analyzer').getLandsDetailForPanel({ cachedOnly: args[0] === true });
                 break;
             case 'getFriends':
-                result = await getFriendsList(args[0] === true, { throwOnError: true });
+                result = await getFriendsList(args[0] === true, { throwOnError: true, syncQQ: args[1] === 'syncQQ' });
                 break;
             case 'getFriendOnlineHistory': {
                 // 读在线会话历史：实时边沿优先，服务端证据（last_login + last_online）兜底佐证。

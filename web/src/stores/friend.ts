@@ -82,6 +82,7 @@ export const useFriendStore = defineStore('friend', () => {
   const knownFriendListReady = ref(false)
   const knownFriendError = ref('')
   const friendListReady = ref(false)
+  const qqSyncError = ref('')
   const knownFriendSettingsLoading = ref(false)
   const knownFriendSettingsSaving = ref(false)
 
@@ -111,6 +112,7 @@ export const useFriendStore = defineStore('friend', () => {
     knownFriendSettingsSaving.value = false
     knownFriendListReady.value = false
     knownFriendError.value = ''
+    qqSyncError.value = ''
     friendListReady.value = false
   }
 
@@ -204,29 +206,44 @@ export const useFriendStore = defineStore('friend', () => {
     return merged
   }
 
-  async function fetchFriends(accountId: string, forceSync = false) {
+  async function fetchFriends(accountId: string, forceSync = false, syncQQ = false) {
     if (!accountId)
       return
     const requestedId = String(accountId)
     // 代次保护：更晚的请求开始后，旧响应不写列表、旧 finally 不清新请求的 loading
     const seq = ++friendsReqSeq
+    const manualQQ = forceSync && syncQQ
+    if (manualQQ)
+      qqSyncError.value = ''
     friendListReady.value = false
     loading.value = true
     try {
-      const res = await api.get('/api/friends', {
-        errorFeedback: forceSync ? 'global' : 'consumer',
-        headers: { 'x-account-id': accountId },
-        params: forceSync ? { forceSync: 'true' } : {},
-      })
+      const headers = { 'x-account-id': accountId }
+      const res = manualQQ
+        ? await api.post('/api/friends/sync', {}, { headers, errorFeedback: 'consumer', timeout: 120000 })
+        : await api.get('/api/friends', {
+            errorFeedback: forceSync ? 'global' : 'consumer',
+            headers,
+            params: forceSync ? { forceSync: 'true' } : {},
+          })
       if (seq !== friendsReqSeq || !isCurrentAccount(requestedId))
         return
       if (res.data.ok && Array.isArray(res.data.data)) {
         friends.value = mergeOnlineEvidence(res.data.data)
         friendListReady.value = true
       }
+      else if (manualQQ) {
+        qqSyncError.value = '未收到有效的好友名单，请在账号上线后刷新列表。'
+      }
     }
-    catch {
-      // Preserve the last roster when a periodic refresh fails.
+    catch (error: any) {
+      if (!manualQQ || seq !== friendsReqSeq || !isCurrentAccount(requestedId))
+        return
+      const status = error?.response?.status
+      const message = error?.response?.data?.error
+      qqSyncError.value = [409, 429].includes(status) && typeof message === 'string' && message
+        ? message
+        : '好友同步未完成，已保留当前显示。请稍后刷新列表。'
     }
     finally {
       if (seq === friendsReqSeq)
@@ -740,6 +757,7 @@ export const useFriendStore = defineStore('friend', () => {
     knownFriendListReady,
     knownFriendError,
     friendListReady,
+    qqSyncError,
     knownFriendSettingsLoading,
     knownFriendSettingsSaving,
     clearFriendData,

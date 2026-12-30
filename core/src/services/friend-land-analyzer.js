@@ -411,9 +411,10 @@ function mergeRipeSnapshotsIntoFriends(friends) {
  * 并发（含强制刷新）共享同代在途读取；读取失败释放在途引用并返回空数组，
  * 不缓存失败结果、不自动重试。throwOnError 用于必须区分名单为空和查询失败的调用方。
  */
-async function getFriendsList(forceRefresh = false, { throwOnError = false } = {}) {
+async function getFriendsList(forceRefresh = false, { throwOnError = false, syncQQ = false } = {}) {
   try {
     const scope = currentRosterScope();
+    if (syncQQ && scope.platform !== 'qq') throw new Error('请使用 QQ 账号同步好友');
     if (!forceRefresh && friendsListCache) {
       friendsListCache = mergeRipeSnapshotsIntoFriends(friendsListCache);
       return friendsListCache;
@@ -421,7 +422,11 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
 
     const inflight = friendsListInFlight;
     if (inflight && inflight.generation === friendsListGeneration) {
-      return await inflight.promise;
+      if (!syncQQ || inflight.syncQQ) return await inflight.promise;
+      // A narrower pending read cannot satisfy a manual discovery request.
+      await inflight.promise;
+      if (currentRosterScope() !== scope) throw new Error('好友连接已变更');
+      return getFriendsList(true, { throwOnError, syncQQ });
     }
 
     log('好友', '开始获取好友列表', {
@@ -430,8 +435,8 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
     });
 
     const generation = friendsListGeneration;
-    const promise = fetchFriendsListOnce(forceRefresh, scope, generation);
-    friendsListInFlight = { generation, promise };
+    const promise = fetchFriendsListOnce(forceRefresh, scope, generation, syncQQ);
+    friendsListInFlight = { generation, promise, syncQQ };
     try {
       return await promise;
     } finally {
@@ -441,6 +446,15 @@ async function getFriendsList(forceRefresh = false, { throwOnError = false } = {
       }
     }
   } catch (err) {
+    if (throwOnError && syncQQ) {
+      // The Worker transports only the message for list reads. Classify
+      // structured errors here, before the transport drops those fields.
+      const { strictBudgetRejection, strictServerBusinessError } = require('./operation-error-meta');
+      if (strictBudgetRejection(err)) throw new Error('QQ_SYNC_LIMIT');
+      if (strictServerBusinessError(err)) throw new Error('QQ_SYNC_REFUSED');
+      if (err.code === 'LOCAL_CONNECTION_CHANGED') throw new Error('好友连接已变更');
+      if (err.code === 'LOCAL_REQUEST_TIMEOUT') throw new Error('QQ_SYNC_TIMEOUT');
+    }
     if (throwOnError) throw err;
     log('好友', `获取好友列表失败: ${err.message}`, {
       module: 'friend',
@@ -486,10 +500,14 @@ function gameFriendRow(friend, dogInfoCache, now, current = true) {
 }
 
 /** Only the current roster generation can merge notifications and write the cache. */
-async function fetchFriendsListOnce(forceRefresh, scope, generation) {
+async function fetchFriendsListOnce(forceRefresh, scope, generation, syncQQ) {
   const { getAllFriends } = require('./friend-api');
   let partial = false;
-  const allFriendsReply = await getAllFriends(forceRefresh, observation => { partial = observation.partial; });
+  const isCurrent = () => generation === friendsListGeneration && currentRosterScope() === scope
+    && (!scope.socket || scope.socket.readyState === 1);
+  const allFriendsReply = await getAllFriends(forceRefresh, observation => { partial = observation.partial; },
+    undefined, { syncQQ, isCurrent });
+  if (syncQQ && !isCurrent()) throw new Error('好友名单已变化，请重新同步');
   if (currentRosterScope() !== scope || (scope.socket && scope.socket.readyState !== 1))
     throw Object.assign(new Error('好友连接已变更，请重新读取名单'), { code: 'LOCAL_CONNECTION_CHANGED' });
   if (partial || !Array.isArray(allFriendsReply?.game_friends))

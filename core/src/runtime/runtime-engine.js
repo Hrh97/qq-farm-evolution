@@ -212,7 +212,10 @@ function createRuntimeEngine(options = {}) {
         deleteAccount: store.deleteAccount,
         scheduleAutoRelogin: autoCodeRefresh.scheduleRelogin,
         scheduleKickoutRelogin: autoCodeRefresh.scheduleKickoutRelogin,
-        scheduleAccountRefresh: autoCodeRefresh.workerStarted,
+        scheduleAccountRefresh(id, opts) {
+            portable?.workerStarted?.(id);
+            autoCodeRefresh.workerStarted(id, opts);
+        },
         scheduleInvalidCodeRecovery: autoCodeRefresh.scheduleInvalidCodeRecovery,
         onRecoveryWorkerConnected: autoCodeRefresh.workerConnected,
         onRecoveryWorkerFailed: autoCodeRefresh.workerFailed,
@@ -308,7 +311,10 @@ function createRuntimeEngine(options = {}) {
         nextConfigRevision,
         broadcastConfigToWorkers,
         startWorker,
-        stopWorker,
+        stopWorker(id) {
+            portable?.stopping?.(id);
+            return stopWorker(id);
+        },
         restartWorker,
         scheduleAutoCodeRefresh: autoCodeRefresh.scheduleAccount,
         updateRecoverySettings: autoCodeRefresh.updateAccountSettings,
@@ -394,7 +400,8 @@ function createRuntimeEngine(options = {}) {
     /** 启动所有账号 */
     async function startAllAccounts() {
         replayedOffline.clear();
-        const boot = new Set((store.getAccounts().accounts || []).filter(store.isAccountAutoLogin).map(account => String(account.id)));
+        const boot = new Set((store.getAccounts().accounts || []).filter(account => store.isAccountAutoLogin(account)
+            && !portable?.isStopped?.(account)).map(account => String(account.id)));
         startingAccounts = boot;
         try {
             await runStartup(id => startingAccounts === boot && boot.has(String(id)));
@@ -549,7 +556,7 @@ function createRuntimeEngine(options = {}) {
         if (shouldAutoStart && !restored) {
             await startAllAccounts();
         }
-        autoCodeRefresh.rescheduleAll();
+        autoCodeRefresh.rescheduleAll(portable.isStopped);
         // 扫码维护参考计划的本地巡检：只读注册表与账号状态，零网络探测。
         try {
             getSharedWxLoginReminder().startMaintenanceSweep();
