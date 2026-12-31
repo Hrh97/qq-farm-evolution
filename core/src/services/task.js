@@ -91,7 +91,19 @@ async function getTaskInfo() {
     types.TaskInfoRequest.create({})
   ).finish();
   const { body } = await sendMsgAsync('gamepb.taskpb.TaskService', 'TaskInfo', request);
-  return types.TaskInfoReply.decode(body);
+  const reply = types.TaskInfoReply.decode(body);
+  if (reply.task_info) reply.task_info = farmTasks(reply.task_info);
+  return reply;
+}
+
+// A late scene notification can arrive after the farm has already been restored.
+function farmTasks(info) {
+  const keep = task => ![7, 8, 9].includes(toNum(task.task_type));
+  const groups = ['daily_tasks', 'growth_tasks', 'tasks'];
+  if (!groups.some(k => info[k]?.some(task => !keep(task)))) return info;
+  const farm = { ...info, actives: [] };
+  for (const key of groups) farm[key] = (info[key] || []).filter(keep);
+  return farm;
 }
 
 async function claimTaskReward(taskId, doShared = false) {
@@ -510,6 +522,7 @@ function onTaskInfoNotify(payload) {
   if (!payload) return;
   if (!isAutomationOn('task')) return;
 
+  payload = farmTasks(payload);
   // 「任务优先」：推送里也同步一次目标种子，实时性更好
   syncTaskSeedTargets(payload);
 
