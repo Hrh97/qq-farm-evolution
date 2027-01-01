@@ -134,8 +134,9 @@ function logAutomationResult(context, operation, fallback = 'error') {
       : operation?.reconciliation && outcome === 'unknown' ? '待核账，程序将自动复查' : AUTOMATION_RESULT_LABELS[outcome];
   automationLog(`${context.label || AUTOMATION_LABELS[action]}${target ? `（${target}）` : ''}${outcomeLabel}${details.length ? ` · ${details.join(' · ')}` : ''}`,
     { event: 'ranch_automation_action', logKind: 'action', action, result: outcome, count: completed, completed, requested, target, costs, rewards,
+      ...(outcome === 'not_sent' && context.saleRefusal),
       ...(operation?.stealReceipt && { receiptedShelves: operation.stealReceipt.keys.length }),
-      ...(context.reason ? { reason: context.reason } : {}) },
+      ...(outcome === 'not_sent' && context.reason && !context.saleRefusal ? { reason: context.reason } : {}) },
     outcome !== 'confirmed' && outcome !== 'reconciled');
 }
 

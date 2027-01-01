@@ -67,6 +67,7 @@ const showConfirm = ref(false)
 const confirmMessage = ref('')
 const confirmLoading = ref(false)
 const pendingAction = ref<(() => Promise<any>) | null>(null)
+let friendOperationEpoch = 0
 const friendToDelete = ref<{ accountId: string, gid: number, name: string } | null>(null)
 const avatarErrorKeys = ref<Set<string>>(new Set())
 const searchKeyword = ref('')
@@ -554,6 +555,7 @@ const unsubscribeOnlineEvidence = statusStore.onOnlineEvidence((entry: any) => {
     friendStore.applyOnlineEvidenceLog(entry)
 })
 onBeforeUnmount(() => {
+  friendOperationEpoch++
   unsubscribeOnlineEvidence()
   friendStore.cancelInteractRead()
 })
@@ -597,6 +599,7 @@ watch(currentAccountId, (newId, oldId) => {
   currentPage.value = 1
   filterNow.value = Date.now()
   if (oldId !== undefined && newId !== oldId) {
+    friendOperationEpoch++
     pendingAction.value = null
     confirmLoading.value = false
     showConfirm.value = false
@@ -710,8 +713,11 @@ function toggleFriend(friendId: string) {
 
 async function handleOp(friendId: string, type: string, e: Event) {
   e.stopPropagation()
-  if (!currentAccountId.value)
+  const accountId = currentAccountId.value
+  if (!accountId)
     return
+  const epoch = friendOperationEpoch
+  const current = () => epoch === friendOperationEpoch && accountId === currentAccountId.value
 
   const opNames: Record<string, string> = {
     steal: '偷取',
@@ -721,25 +727,31 @@ async function handleOp(friendId: string, type: string, e: Event) {
     bad: '捣乱',
   }
 
-  if (type === 'bad') {
-    confirmAction('确定对好友执行捣乱操作吗?', async () => {
-      toast.info('已在捣乱中，间隔较长，请稍后返回好友土地查看')
-      friendStore.operate(currentAccountId.value!, friendId, type)
-      return { ok: true }
-    })
+  const action = opNames[type] || type
+  const run = async () => {
+    const result = await friendStore.operate(accountId, friendId, type)
+    if (!current() || result?.stale)
+      return
+    if (result?.ok)
+      toast.success(result.message || `${action}完成`)
+    else
+      toast.error(result?.message || `${action}结果未确认，请核对好友土地`)
+    return result
   }
-  else {
-    confirmAction(`确定对好友执行${opNames[type] || type}操作吗?`, async () => {
-      const result = await friendStore.operate(currentAccountId.value!, friendId, type)
-      if (result?.ok) {
-        toast.success(result.message || `${opNames[type] || type}完成`)
-      }
-      else {
-        toast.error(result?.message || `${opNames[type] || type}失败`)
-      }
-      return result
-    })
-  }
+
+  confirmAction(`确定对好友执行${action}操作吗?`, async () => {
+    if (!current())
+      return
+    if (type === 'bad') {
+      toast.info('捣乱操作处理中，请稍候')
+      void run().catch(() => {
+        if (current())
+          toast.error('捣乱结果未确认，请核对好友土地')
+      })
+      return
+    }
+    return run()
+  })
 }
 
 async function handleToggleBlacklist(friend: any, e: Event) {
@@ -958,7 +970,6 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
     },
   )
 }
-
 </script>
 
 <template>
@@ -1676,7 +1687,6 @@ async function handleRemoveKnownFriendGid(friend: any, e: Event) {
         @cancel="closeFriendDeletion"
       />
     </Teleport>
-
   </div>
 </template>
 

@@ -160,7 +160,10 @@ function makeHarness(t, options = {}) {
     getCanGetHelpExp: () => true, getHelpAutoDisabledByLimit: () => false, updateOperationLimits: () => {},
     getRemainingTimes: () => state.canOperate ? 99 : 0, getBadRemainingTimes: () => 99,
     canGetExpByCandidates: () => true, setCanGetHelpExp: () => {},
-    helpWater: async (gid, ids) => { state.watering = { gid, ids }; },
+    helpWater: async (gid, ids) => {
+      state.watering = { gid, ids };
+      return { land: ids.map(id => ({ id, plant: { id: 1, dry_num: 0 } })) };
+    },
     stealHarvest: async (gid, lands) => {
       state.harvests.push({ gid, lands: [...lands], at: clock.now });
       if (state.stealHandler) return state.stealHandler(gid, lands);
@@ -781,7 +784,10 @@ test('actual visit retryNeeded retains original 90-second evidence and future la
   assert.equal(stateOf(h).actionCache[0].stealableSince, first.stealableSince);
   h.clock.now += 1000; await h.orchestrator.checkFriends({ onlySteal: true });
   assert.equal(stateOf(h).actionCache[0].stealableSince, first.stealableSince, 'retry failure never renews grace');
-  assert.equal(h.state.harvests.length, 4, 'each attempt preserves failed batch and per-land fallback');
+  assert.equal(h.state.visits.length, 2, 'each new attempt starts with a fresh visit');
+  assert.equal(h.state.attempts.filter(row => row.method === 'CheckCanOperate').length, 2);
+  assert.deepEqual(h.state.harvests.map(row => row.lands), [[1], [1]], 'never split a rejected single plot into itself');
+  assert.deepEqual(h.state.harvests.map(row => row.at), h.state.visits.map(row => row.at));
   const future = deferred(); future.resolve({ lands: [{ id: 1, plant: { id: 100, phases: [{ begin_time: sec - 10 }, { begin_time: sec + 600 }] } }] });
   h.state.enterGate = future; h.state.analyzer = null;
   await h.orchestrator.checkFriends({ onlySteal: true });
@@ -1064,7 +1070,7 @@ test('a full warehouse stops the priority batch without a per-plot retry, then r
   assert.equal(result.stealSettled, false);
   assert.equal(result.retryNeeded, false);
   assert.equal(h.tally.steal, 0);
-  h.state.stealHandler = () => ({});
+  h.state.stealHandler = (_, ids) => ({ land: ids.map(id => ({ id, plant: { id: 1, stealable: false } })) });
   h.clock.now += 119999;
   const held = await h.read(81002, false);
   assert.equal(held.entered, false);
@@ -1105,9 +1111,15 @@ test('manual harvest reports full storage and a later manual fruit receipt relea
   h.state.stealHandler = () => ({});
   await h.read();
   assert.equal(h.state.harvests.length, 1);
+  const unconfirmed = await h.visit.doFriendOperation(81001, 'steal');
+  assert.equal(unconfirmed.ok, false);
+  assert.equal(unconfirmed.count, 0);
+  await h.read();
+  assert.equal(h.state.harvests.length, 2, 'unconfirmed batch cannot release the warehouse hold');
+  h.state.stealHandler = () => ({ land: h.lands.map(({ id }) => ({ id, plant: { id: 1, stealable: false } })) });
   assert.equal((await h.visit.doFriendOperation(81001, 'steal')).count, 3);
   await h.read();
-  assert.equal(h.state.harvests.length, 3);
+  assert.equal(h.state.harvests.length, 4);
 });
 
 test('a timeout with the same message cannot become a full warehouse conclusion', async t => {
@@ -1123,6 +1135,7 @@ test('a confirmed capacity refusal in a mixed visit still allows enabled waterin
   const h = capacityHarness(t);
   h.state.automation.friend_help = true;
   Object.assign(h.state.analyzer, { needWater: [5], needBug: [], needWeed: [] });
+  h.lands.push(...[5, 6].map(id => ({ id, plant: { id: 1, dry_num: 1 } })));
   h.state.enterGate = { promise: Promise.resolve({ lands: h.lands }) };
   const visit = () => h.visit.visitFriend({ gid: 81001, name: '合成好友' }, h.tally, 80001, 'synthetic-budget-account');
   const result = await visit();
@@ -1148,4 +1161,30 @@ test('warehouse cooldown never upgrades expired summary evidence into a new matu
   assert.deepEqual(schedule.collectTargets(opts), []);
   assert.equal(schedule.nearest(now + 120000), 0);
   assert.deepEqual(schedule.collectTargets({ ...opts, now: now + 120000 }), []);
+});
+
+test('餐厅借读仅识别同一轮的读取回调，未指定或其他调用者仍受摘要占位保护', async t => {
+  const h = makeHarness(t);
+  const slow = deferred();
+  const own = () => 2500;
+  const other = () => 2500;
+  h.state.summaryHandler = () => slow.promise;
+  const run = h.orchestrator.refreshFriendRipeSchedule({ rosterOnly: true, requestTimeout: own });
+  await flush();
+  const busy = h.orchestrator.isFarmSummaryReadActive;
+  assert.equal(busy(), true);
+  assert.equal(busy(other), true);
+  assert.equal(busy(own), false);
+  slow.resolve({ game_friends: [] });
+  await run;
+  assert.equal(busy(), false);
+  const next = deferred();
+  h.state.summaryHandler = () => next.promise;
+  const ordinary = h.orchestrator.refreshFriendRipeSchedule({ force: true });
+  await flush();
+  assert.equal(busy(), true);
+  assert.equal(busy(own), true);
+  next.resolve({ game_friends: [] });
+  await ordinary;
+  assert.equal(busy(), false);
 });
